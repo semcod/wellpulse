@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from . import Pulse, PulseError, __version__
-from .detector import load
+from .archives import recover_archives
+from .detector import MAX_TIME, load
 from .store import ensure
 from .stream import lines, read_jsonl, read_sqlite
 
@@ -48,6 +49,11 @@ def parser():
             src.add_argument("--sqlite", type=Path, help="explicit read-only URTLog database")
             cmd.add_argument("--batch", type=int, default=500)
             cmd.add_argument("--since-us", type=int, default=0, help="SQLite lower time bound")
+            cmd.add_argument(
+                "--archives",
+                action="store_true",
+                help="also recover URTLog checkpoints since a positive --since-us bound",
+            )
         if name == "watch":
             cmd.add_argument(
                 "--cycles", type=int, default=0, help="0 runs in foreground until interrupted"
@@ -109,38 +115,61 @@ def _observe(pulse, args):
     ensure(
         1 <= args.batch <= 10000 and (args.sqlite or not args.since_us), "invalid_batch_or_start"
     )
+    ensure(
+        not args.archives or (args.sqlite and 0 < args.since_us <= MAX_TIME),
+        "archives_require_sqlite_and_since_us",
+    )
+    recovery = None
+    status = 0
     index = 0
-    failed = False
     while cycles == 0 or index < cycles:
+        started = time.monotonic()
         index += 1
         refreshed = None
         if args.tickets:
             from .bridge import sync
 
             refreshed = sync(pulse, tickets=True, limit=args.limit, linked_only=True)
-            failed = failed or bool(refreshed["failures"])
+            status = max(status, int(bool(refreshed["failures"])))
         if args.sqlite:
             feed = read_sqlite(pulse, args.sqlite, limit=args.batch, start_us=args.since_us)
         elif args.source == "-":
             feed = pulse.feed(lines(sys.stdin.buffer, args.batch))
         else:
             feed = read_jsonl(pulse, args.source, limit=args.batch, follow=watch)
-        synced = pulse.sync(tickets=args.tickets, limit=args.limit)
-        _emit(
-            {
-                "cycle": index,
-                "feed": feed,
-                "sync": synced,
-                "refresh": refreshed,
-                "authority": "none",
-            }
-        )
-        failed = failed or bool(synced["failures"])
+        if args.archives and recovery is None:
+            recovery = recover_archives(
+                pulse,
+                args.sqlite,
+                start_us=args.since_us,
+                limit=args.batch,
+                slice_seconds=min(args.interval / 2, 0.5) if watch else None,
+            )
+        receipt = {"cycle": index, "feed": feed, "refresh": refreshed, "authority": "none"}
+        while True:
+            archive = next(recovery, None) if recovery is not None else None
+            if archive is None:
+                recovery = None
+                if "feed" not in receipt:
+                    break
+            else:
+                receipt["archive"] = archive
+                if "error" in archive:
+                    status = 2
+            synced = pulse.sync(tickets=args.tickets, limit=args.limit)
+            _emit(dict(receipt, sync=synced))
+            status = max(status, int(bool(synced["failures"])))
+            if watch or recovery is None:
+                break
+            # Finite ingestion drains this archive snapshot. A watch consumes one
+            # retained batch per cycle and always polls the live table first.
+            receipt = {"cycle": index, "authority": "none"}
         if not watch and args.source == "-" and feed["inputs"] == args.batch:
             cycles += 1
         if watch and (not cycles or index < cycles):
-            time.sleep(args.interval)
-    return int(failed)
+            elapsed = time.monotonic() - started if args.archives else 0
+            time.sleep(max(0, args.interval - elapsed))
+    return status
 
 
 def _dispatch(pulse, args):

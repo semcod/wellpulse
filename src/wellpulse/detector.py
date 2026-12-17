@@ -200,6 +200,17 @@ def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> lis
             status = outcome
         if who == "welllint" and meta.get("state") == "absent":
             return [Event(event_id, fingerprint, at, observer, "", None)]
+        # A failed reconciliation can report an upstream check blocking the review.
+        # Keep the actual verifier's failure and any specific failure class intact.
+        if (
+            who == "validator-agent"
+            and status in {"failed", "error"}
+            and code == "CI_BLOCKED"
+            and _string(meta.get("reason")).lower() == "ci_blocked"
+            and _string(meta.get("reconcile_status")).lower() == "blocked"
+            and not failure
+        ):
+            status = "blocked"
         signal = _signal(who, status, code, failure)
         repo = _string(row.get("repository") or meta.get("repository"))
         # Ignore volatile attempts, run IDs and Git revisions when grouping an episode.

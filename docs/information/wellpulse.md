@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "wellpulse",
   "kind": "information",
-  "version": 2,
+  "version": 3,
   "title": "Operating the sensor and reviewing diagnoses",
   "status": "draft",
   "owner": "semcod/wellpulse",
@@ -11,10 +11,13 @@
   "created": "2026-12-17",
   "updated": "2026-12-17",
   "review_after": "2027-03-17",
-  "source_revision": "cedfe7450ea3288d5a0bf11f4a3d5747f564ba58",
+  "source_revision": "ea91433db8e5560b422d928df1de505cf6f3d8a9",
   "affected_repositories": ["semcod/wellpulse"],
   "evidence": [
     "repo://semcod/wellpulse/tests/test_wellpulse.py",
+    "repo://semcod/wellpulse/src/wellpulse/archives.py",
+    "repo://semcod/wellpulse/src/wellpulse/stream.py",
+    "repo://semcod/wellpulse/src/wellpulse/detector.py",
     "repo://semcod/wellpulse/src/wellpulse/pilot.py",
     "repo://semcod/wellpulse/src/wellpulse/_pilot_gateway.py",
     "repo://semcod/wellpulse/src/wellpulse/_pilot_worker.py",
@@ -100,6 +103,67 @@ batches, then `pulse.sync(tickets=True)` and inspect `failures`. In a
 Codex, Claude or agy task, send structured observations to the foreground
 sensor and call `sync --tickets` on completion. Require the same protected
 checks in CI irrespective of the harness.
+
+### Restore observations after URTLog retention
+
+The live SQLite table can lose rows to retention between two polls. Set
+`START_US` to a positive UTC Unix timestamp in microseconds at or before
+the gap. Choose the trusted journal and its existing sibling `archive/`
+directory. Start with a private test store and no ticket delivery.
+
+```sh
+wellpulse --store "$store" ingest --sqlite "$JOURNAL" --since-us "$START_US" \
+  --archives --batch 500
+wellpulse --store "$store" summary
+wellpulse --store "$store" verify
+```
+
+With `--archives`, a finite ingestion reads one live batch and drains the
+selected retention snapshot in batches. The same option on `watch` polls
+the live table first on each cycle, then handles at most one retained
+batch. It yields progress during long archive checks so that live intake
+can continue. Only enable `--tickets` once the scope and case rate are
+understood. Keep one Planfile delivery worker per store.
+
+```sh
+wellpulse --store "$store" watch --sqlite "$JOURNAL" --since-us "$START_US" \
+  --archives --batch 500 --tickets --limit 10
+```
+
+Both the checkpoint creation time and the record time must meet the lower
+bound. Use the same path and bound on restart. The input checkpoint binds
+the file name and compressed SHA-256. Before committing a batch the reader
+checks the immutable snapshot, gzip trailer, counts, sequence, identities,
+each link hash and consecutive predecessors. Retention can split a chain.
+Use URTLog separately for whole-chain verification. The local database and
+its operator are the trust boundary.
+
+Read `archive.verifying` and `archive.scanning` as progress.
+`archive.complete` applies to one checkpoint. A committed cursor and the
+event identities allow restarts even if the same observation also appeared
+in the live stream. Repeated reads preserve old opinions and review results.
+A missing, corrupt or unprocessed expired checkpoint produces an
+`archive.error` and exit 2 on completion. The live watch continues.
+Check the original journal, retention metadata and backups before retrying.
+A clean read cannot establish coverage for data lost before indexing.
+
+Use a POSIX host. Each pass covers at most 256 checkpoints. Files are
+bounded to 64 MiB compressed, 512 MiB expanded, 250,000 records and
+1 MiB per wrapper line. Oversized files require separate trusted handling.
+For an offline Python replay, iterate `recover_archives(pulse, journal,
+start_us=start, limit=500)` from `wellpulse.archives`. Inspect every
+receipt for errors and run the usual synchronization step.
+
+### Separate a failed check from a blocked review
+
+A verifier reporting failure and an independent reviewer waiting on that
+failure are different observations. For a failed Validator reconciliation,
+`reason=ci_blocked` together with `reconcile_status=blocked` identifies
+`operation_blocked` unless a specific failure class takes precedence.
+Confirm the upstream `verification_failed` against its own evidence.
+Link both to the same revision when investigating. Re-run `assess`
+against the exact original bytes after a correction. A successful detector
+replay never clears the CI failure or authorizes a merge.
 
 ### Review a case
 
@@ -264,7 +328,7 @@ control set establishes replay behavior for these examples only.
 
 ```dsl
 DOCUMENT WELLPULSE_ADOPTION
-VERSION 2
+VERSION 3
 MODE STRICT
 PURPOSE "Check detector adoption and declared verification"
 POLICY "semcod.welllint/standard/v1"
