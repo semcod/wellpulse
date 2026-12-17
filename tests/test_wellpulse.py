@@ -808,3 +808,331 @@ def test_one_evidence_class_cannot_mean_two_different_verdicts(original, choice,
     from wellpulse.pilot import diagnosis
 
     assert diagnosis(original, choice) == (verdict, signal)
+
+
+@pytest.mark.parametrize(
+    "source,status,reason,reconciliation,expected",
+    [
+        ("validator-agent", "failed", "ci_blocked", "blocked", "operation_blocked"),
+        ("validator-agent", "error", "ci_blocked", "blocked", "operation_blocked"),
+        ("validator-agent", "failed", "ci_blocked", "", "verification_failed"),
+        ("validator-agent", "failed", "failed", "blocked", "verification_failed"),
+        ("validator-agent", "timeout", "ci_blocked", "blocked", "execution_timeout"),
+        ("validator-agent", "succeeded", "ci_blocked", "blocked", None),
+        ("onedev-agent", "failed", "ci_blocked", "blocked", "verification_failed"),
+    ],
+)
+def test_upstream_failure_and_blocked_review(source, status, reason, reconciliation, expected):
+    record = event(status=status, source=source)
+    record["metadata"].update(reason=reason, reconcile_status=reconciliation)
+    assert detect(record)[0].signal == expected
+
+
+def archive_source(tmp_path, *, mutate=None, records=None):
+    """Match URTLog's retained checkpoint format with artificial observations."""
+    import gzip
+
+    source = tmp_path / "events.db"
+    folder = tmp_path / "archive"
+    folder.mkdir()
+    target = folder / "events-100-8.jsonl.gz"
+    rows = []
+    previous = "0" * 64
+    for seq, record in zip([8, 9, 12], records or [event(1), event(2), event(3)], strict=True):
+        if seq == 12:
+            previous = "b" * 64  # Link 11 is still in the live journal.
+        raw = json.dumps(record)
+        checksum = hashlib.sha256(f"{previous}\n{raw}".encode()).hexdigest()
+        rows.append(
+            {
+                "chain_seq": seq,
+                "event_id": record["event_id"],
+                "prev_hash": previous,
+                "chain_hash": checksum,
+                "record_json": raw,
+            }
+        )
+        previous = checksum
+    if mutate:
+        mutate(rows)
+    target.write_bytes(gzip.compress(b"".join(json.dumps(r).encode() + b"\n" for r in rows)))
+    pin = hashlib.sha256(target.read_bytes()).hexdigest()
+    with sqlite3.connect(source) as db:
+        db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, at_us INTEGER, record_json TEXT)")
+        db.execute("INSERT INTO events VALUES(1,2,?)", (json.dumps(event(2)),))
+        db.execute(
+            "CREATE TABLE event_chain_checkpoints(seq INTEGER PRIMARY KEY,created_us,"
+            "removed_events,first_chain_seq,last_chain_seq,archive_path,archive_sha256)"
+        )
+        db.execute(
+            "INSERT INTO event_chain_checkpoints VALUES(4,100,3,8,12,?,?)", (str(target), pin)
+        )
+    db.close()
+    return source, target
+
+
+def test_recover_restart_overlap_and_reviewed_replay(pulse, tmp_path):
+    from wellpulse.archives import recover_archives
+
+    db, target = archive_source(tmp_path)
+    assert read_sqlite(pulse, db, start_us=2)["created"] == 1
+    assert pulse.sync(tickets=True)["linked"] == 1
+    first = next(recover_archives(pulse, db, limit=1, start_us=2))
+    assert first["feed"]["replayed"] == 1 and not first["complete"]
+    with Pulse(pulse.root) as resumed:
+        (second,) = recover_archives(resumed, db, limit=1, start_us=2)
+        assert second["feed"]["grouped"] == 1 and second["complete"]
+        assert list(recover_archives(resumed, db, start_us=2)) == []
+        assert not resumed.sync(tickets=True)["failures"]
+        assert resumed.summary()["observations"] == 2
+        assert resumed.verify(links=True)["tickets"] == 1
+        assert target.is_file() and not list(recover_archives(resumed, db, start_us=101))
+        assert not any(
+            b"never-copy" in f.read_bytes() for f in resumed.root.rglob("*") if f.is_file()
+        )
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "digest",
+        "count",
+        "order",
+        "chain",
+        "identity",
+        "truncated",
+        "path",
+        "file_link",
+        "dir_link",
+        "absent",
+    ],
+)
+def test_archive_rejects_corruption_before_first_commit(problem, pulse, tmp_path):
+    from wellpulse.archives import recover_archives
+
+    def change(rows):
+        if problem == "order":
+            rows[-1]["chain_seq"] = 9
+        if problem == "chain":
+            rows[-1]["chain_hash"] = "0" * 64
+        if problem == "identity":
+            rows[-1]["event_id"] = "unrelated"
+
+    db, target = archive_source(tmp_path, mutate=change)
+    with sqlite3.connect(db) as edit:
+        if problem == "count":
+            edit.execute("UPDATE event_chain_checkpoints SET removed_events=2")
+        if problem == "absent":
+            target.unlink()
+        if problem == "digest":
+            target.write_bytes(target.read_bytes() + b"x")
+        if problem == "truncated":
+            target.write_bytes(target.read_bytes()[:-6])
+            edit.execute(
+                "UPDATE event_chain_checkpoints SET archive_sha256=?",
+                (hashlib.sha256(target.read_bytes()).hexdigest(),),
+            )
+        if problem in {"path", "file_link"}:
+            elsewhere = target.rename(tmp_path / "private")
+            if problem == "path":
+                edit.execute("UPDATE event_chain_checkpoints SET archive_path=?", (str(elsewhere),))
+            else:
+                target.symlink_to(elsewhere)
+        if problem == "dir_link":
+            elsewhere = target.parent.rename(tmp_path / "private")
+            target.parent.symlink_to(elsewhere, target_is_directory=True)
+    edit.close()
+    (result,) = recover_archives(pulse, db, start_us=1, limit=1)
+    assert result["error"].startswith("archive_") and result["checkpoint"] == 4
+    if problem == "absent":
+        assert result["error"] == "archive_missing"
+    assert str(tmp_path) not in json.dumps(result) and "never-copy" not in json.dumps(result)
+    assert pulse.summary()["observations"] == 0
+    assert not pulse.db.execute("SELECT COUNT(*) FROM cursors").fetchone()[0]
+
+
+def test_archive_watch_live_after_failure_and_recovery(tmp_path, capsys):
+    db, target = archive_source(tmp_path)
+    args = [
+        "--store",
+        str(tmp_path / "store"),
+        "watch",
+        "--sqlite",
+        str(db),
+        "--archives",
+        "--cycles",
+        "2",
+        "--interval",
+        "0.05",
+        "--batch",
+        "1",
+    ]
+    assert main(args) == 2
+    capsys.readouterr()
+    args += ["--since-us", "2"]
+    original = target.read_bytes()
+    target.write_bytes(b"bad")
+    assert main(args) == 2
+    bad = capsys.readouterr().out
+    assert "never-copy" not in bad and str(tmp_path) not in bad
+    rows = [json.loads(line) for line in bad.splitlines()]
+    assert len(rows) == 2 and rows[0]["feed"]["created"] == 1
+    assert rows[0]["archive"]["error"] == "archive_digest"
+    target.write_bytes(original)
+    assert main(args) == 0
+    first, second = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert first["archive"]["feed"]["replayed"] == 1 and second["archive"]["complete"]
+    with Pulse(tmp_path / "store") as p:
+        assert p.summary()["observations"] == 2
+
+
+def test_finite_archive_replay_drains_and_skips_an_expired_completed_checkpoint(tmp_path, capsys):
+    db, _ = archive_source(tmp_path)
+    args = [
+        "--store",
+        str(tmp_path / "store"),
+        "ingest",
+        "--sqlite",
+        str(db),
+        "--archives",
+        "--since-us",
+        "1",
+        "--batch",
+        "1",
+    ]
+    assert main(args) == 0
+    results = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["archive"]["feed"]["inputs"] for r in results if r.get("archive")] == [1, 1, 1]
+    with sqlite3.connect(db) as edit:
+        edit.execute(
+            "CREATE TABLE event_chain_expired AS SELECT seq AS checkpoint_seq, "
+            "created_us,removed_events,first_chain_seq,last_chain_seq,archive_path,"
+            "archive_sha256 FROM event_chain_checkpoints"
+        )
+        edit.execute("DELETE FROM event_chain_checkpoints")
+    edit.close()
+    assert main(args) == 0
+    args[1] = str(tmp_path / "empty")
+    assert main(args) == 2 and "archive_expired" in capsys.readouterr().out
+
+
+def test_retention_replays_from_checked_bytes_and_rejects_rebinding(tmp_path, pulse):
+    from wellpulse.archives import recover_archives
+
+    db, target = archive_source(tmp_path)
+    batches = recover_archives(pulse, db, start_us=1, limit=1)
+    assert next(batches)["feed"]["created"] == 1
+    original = target.read_bytes()
+    target.write_bytes(b"replaced")
+    assert [r["feed"]["grouped"] for r in batches] == [1, 1]
+    target.write_bytes(original)
+    with sqlite3.connect(db) as edit:
+        edit.execute("UPDATE event_chain_checkpoints SET removed_events=2")
+    edit.close()
+    assert list(recover_archives(pulse, db, start_us=1)) == [
+        {"checkpoint": 4, "error": "archive_checkpoint_changed"}
+    ]
+    assert pulse.summary()["observations"] == 3
+
+
+def test_recovery_releases_journal_and_never_skips_a_live_batch(tmp_path, pulse, monkeypatch):
+    from wellpulse import archives
+
+    db, _ = archive_source(tmp_path)
+    ticks = iter(range(1000))
+    monkeypatch.setattr(archives, "monotonic", lambda: next(ticks))
+    records = [event(i, status="succeeded") for i in range(1, 260)]
+
+    def retained(*_):
+        for i, record in enumerate(records, 1):
+            yield i, i, json.dumps(record).encode()
+
+    monkeypatch.setattr(archives, "_rows", retained)
+    with sqlite3.connect(db) as writer:
+        writer.execute("UPDATE event_chain_checkpoints SET removed_events=259,last_chain_seq=266")
+    writer.close()
+    work = archives.recover_archives(pulse, db, start_us=1, limit=500, slice_seconds=0.05)
+    assert next(work)["verifying"] == 128 and pulse.summary()["observations"] == 0
+    with sqlite3.connect(db, timeout=0) as writer:
+        writer.execute("INSERT INTO events VALUES(2,500,?)", (json.dumps(event(500)),))
+    writer.close()
+    assert read_sqlite(pulse, db, start_us=500)["created"] == 1
+    rest = list(work)
+    assert rest[0]["verifying"] == 256 and rest[-1]["complete"]
+    assert rest[-1]["feed"]["quiet"] == len(records)
+
+
+@pytest.mark.parametrize("name", ["MAX_COMPRESSED", "MAX_EXPANDED", "MAX_ROWS", "MAX_CHECKPOINTS"])
+def test_archive_resource_bounds_fail_before_any_admission(pulse, tmp_path, monkeypatch, name):
+    from wellpulse import archives
+
+    db, _ = archive_source(tmp_path)
+    monkeypatch.setattr(archives, name, 0)
+    (result,) = archives.recover_archives(pulse, db, start_us=1)
+    assert result["error"].startswith("archive_")
+    assert pulse.summary()["observations"] == 0
+
+
+def test_retained_input_needs_a_bound_and_a_checkpoint_table(tmp_path, pulse):
+    from wellpulse.archives import recover_archives
+
+    db = tmp_path / "empty.db"
+    db.touch()
+    for lower in (True, 0, -1, None):
+        with pytest.raises(PulseError, match="invalid_archive_window"):
+            list(recover_archives(pulse, db, start_us=lower))
+    assert list(recover_archives(pulse, db, start_us=1)) == [{"error": "archive_table_missing"}]
+
+
+def test_retention_rejects_an_individually_valid_but_disconnected_link(pulse, tmp_path):
+    from wellpulse.archives import recover_archives
+
+    def disconnect(rows):
+        second = rows[1]
+        second["prev_hash"] = "a" * 64
+        raw = second["record_json"]
+        second["chain_hash"] = hashlib.sha256(("a" * 64 + "\n" + raw).encode()).hexdigest()
+
+    db, _ = archive_source(tmp_path, mutate=disconnect)
+    (error,) = recover_archives(pulse, db, start_us=1)
+    assert error == {"checkpoint": 4, "error": "archive_predecessor"}
+    assert pulse.summary()["observations"] == 0
+
+
+def test_large_window_uses_second_pass_and_no_duplicates_on_retry(pulse, tmp_path, monkeypatch):
+    from wellpulse import archives
+
+    monkeypatch.setattr(archives, "WINDOW_CACHE", 1)
+    db, _ = archive_source(tmp_path)
+    first, second = archives.recover_archives(pulse, db, start_us=2, limit=1)
+    assert first["feed"]["created"] == 1 and second["feed"]["grouped"] == 1
+    assert not list(archives.recover_archives(pulse, db, start_us=2))
+    (other,) = archives.recover_archives(pulse, db, start_us=1)
+    assert other["feed"]["replayed"] == 2
+    assert pulse.summary()["observations"] == 3
+
+
+def test_bad_archive_allows_good_checkpoint_and_later_repair(pulse, tmp_path):
+    from wellpulse.archives import recover_archives
+
+    db, target = archive_source(tmp_path)
+    second = target.parent / "events-110-8.jsonl.gz"
+    second.write_bytes(target.read_bytes())
+    with sqlite3.connect(db) as edit:
+        edit.execute(
+            "UPDATE event_chain_checkpoints SET seq=5, archive_path=?,created_us=110",
+            (str(second),),
+        )
+        edit.execute(
+            "INSERT INTO event_chain_checkpoints SELECT 4,100,removed_events,"
+            "first_chain_seq,last_chain_seq,?,archive_sha256 FROM event_chain_checkpoints",
+            (str(target),),
+        )
+    edit.close()
+    target.unlink()
+    fault, ok = recover_archives(pulse, db, start_us=1)
+    assert fault["error"] == "archive_missing" and ok["feed"]["inputs"] == 3
+    target.write_bytes(second.read_bytes())
+    (retry,) = recover_archives(pulse, db, start_us=1)
+    assert retry["feed"]["replayed"] == 3 and retry["checkpoint"] == 4
+    assert pulse.summary()["observations"] == 3

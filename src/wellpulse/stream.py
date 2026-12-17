@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from wellmanifest_live.operations.check import digest
@@ -79,6 +79,15 @@ def read_jsonl(pulse, path, *, limit=500, follow=True):
     return pulse.feed(batch, cursor=(key, previous, cursor))
 
 
+@contextmanager
+def _journal(source):
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        yield db
+
+
 def read_sqlite(pulse, path, *, limit=500, start_us=0):
     """Checkpoint seq and the last row digest. Replays after replacement are idempotent."""
     ensure(
@@ -90,10 +99,7 @@ def read_sqlite(pulse, path, *, limit=500, start_us=0):
     inode = _identity(source.stat())
     offset = 0
     marker = None
-    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
+    with _journal(source) as db:
         ensure(
             db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='events'"

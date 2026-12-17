@@ -1,0 +1,122 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-003",
+  "summary": "Recover verified URTLog archives and distinguish a blocked Validator",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-003/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "docs/information/wellpulse.md",
+    "pyproject.toml",
+    "src/wellpulse/__main__.py",
+    "src/wellpulse/archives.py",
+    "src/wellpulse/detector.py",
+    "src/wellpulse/stream.py",
+    "tests/test_wellpulse.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [
+    "python"
+  ],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "ea91433db8e5560b422d928df1de505cf6f3d8a9",
+    "targetBranch": "main",
+    "outcome": "Recover URI Bus observations rotated out of an explicit URTLog source and distinguish a failed check from its downstream block.",
+    "nonGoals": [
+      "No production writes, controller changes, automatic labels or remote publication of case data.",
+      "No global chain attestation, implicit host paths or retrospective edits of case evidence."
+    ],
+    "complexity": "L",
+    "estimatedMinutes": 90,
+    "budgets": {
+      "maxAffectedComponents": 4,
+      "maxImplementationFiles": 12,
+      "maxPublicInterfaceChanges": 2,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Keep the live reader independent of opt-in retention recovery. Verify local archive snapshots before replay and use existing transactional cursors for restart.",
+      "components": [
+        {
+          "name": "sensor",
+          "paths": [
+            "src/wellpulse/__main__.py",
+            "src/wellpulse/archives.py",
+            "src/wellpulse/detector.py",
+            "src/wellpulse/stream.py"
+          ]
+        },
+        {
+          "name": "verification",
+          "paths": [
+            "tests/test_wellpulse.py"
+          ]
+        },
+        {
+          "name": "guide",
+          "paths": [
+            "docs/information/wellpulse.md"
+          ]
+        },
+        {
+          "name": "version",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Optional archive recovery for SQLite ingestion and watch",
+        "Structured blocked-validator classification"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the optional reader and classification rule through independent delivery, preserving all prior observations and review history."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Recover matching retained rows in bounded batches from verified URTLog checkpoints, resume across restart and deduplicate against live observations."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Reject unavailable, corrupt and unsafe archive inputs without accepting partial evidence or blocking subsequent live checks. Keep raw payloads out of output and the store."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py",
+          "./project/governance-check.sh",
+          "wellman check --json"
+        ],
+        "evidence": "Use reviewed observations to separate a blocked downstream validator from a failed upstream check, verify links and document opt-in recovery."
+      }
+    ]
+  }
+}
