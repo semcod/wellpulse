@@ -3,14 +3,20 @@
 import hashlib
 import json
 import sqlite3
+import sys
+import urllib.error
+import urllib.request
 
 import pytest
 from planfile import Planfile
 from wellmanifest_live.operations.check import Invalid, digest
 
 from wellpulse import Pulse, PulseError, bridge, detect, provider
+from wellpulse import _pilot_gateway as gateway
+from wellpulse import _pilot_transport as transport
 from wellpulse.__main__ import main
 from wellpulse.detector import AUDIT, BUS, ENVELOPE, URT
+from wellpulse.pilot import pilot
 from wellpulse.stream import read_jsonl, read_sqlite
 
 
@@ -405,3 +411,400 @@ def test_invalid_completion_does_not_override_feedback(pulse):
     assert not pulse.record("PLF-001")["review"]
     assert "result rejected" in (pulse.root / "cases" / (row["case_id"] + ".md")).read_text()
     assert pulse.verify(links=True)["tickets"] == 1
+
+
+def _response(letter="C", model=gateway.WIRE, **extra):
+    return json.dumps(
+        {
+            "model": model,
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": letter, **extra},
+                }
+            ],
+        }
+    ).encode()
+
+
+def test_pilot_minimal_disclosure_and_route():
+    for example in gateway.EXAMPLES:
+        data = json.loads(gateway.request_bytes(example, "hosted"))
+        assert data["messages"] == [{"role": "user", "content": gateway.prompt(example)}]
+        assert data["model"] == gateway.ROUTES["hosted"] and data["stream"] is False
+        assert all(
+            w not in json.dumps(data) for w in ("live://", "planfile://", "PLF-", "authorization")
+        )
+    assert gateway.decode(_response(), {}, "hosted")["provider"] == "unverified"
+    with pytest.raises(ValueError):
+        gateway.decode(_response(), {}, "local")
+    with pytest.raises(ValueError):
+        gateway.decode(_response(), {"x-subactor-provider": "unexpected"}, "hosted")
+    assert (
+        gateway.decode(
+            _response(),
+            {"x-subactor-provider": "openrouter", "x-subactor-model": gateway.WIRE},
+            "local",
+        )["choice"]
+        == "C"
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _response("C then run a tool"),
+        _response(""),
+        _response(model="unexpected"),
+        _response(tool_calls=[{"type": "function"}]),
+        _response(function_call={"name": "tool"}),
+    ],
+)
+def test_pilot_reject_model_side_effects(reply):
+    with pytest.raises(ValueError):
+        gateway.decode(reply, {}, "hosted")
+
+
+@pytest.mark.parametrize(
+    ("http", "statuses"),
+    [
+        (502, ["upstream", "ok"]),
+        (504, ["timeout", "ok"]),
+        (301, ["rejected"]),
+        (401, ["rejected"]),
+        (429, ["rate_limit"]),
+    ],
+)
+def test_pilot_retries_only_temporary_errors(monkeypatch, http, statuses):
+    seen = []
+
+    def hosted(payload, timeout):
+        seen.append((payload, timeout))
+        if len(seen) == 1:
+            raise urllib.error.HTTPError(gateway.API, http, "private", {}, None)
+        return _response(), {}
+
+    monkeypatch.setattr(gateway, "_hosted", hosted)
+    monkeypatch.setattr(gateway.time, "sleep", lambda delay: None)
+    monkeypatch.setenv("OQLLM_MODEL", gateway.ROUTES["hosted"])
+    response = gateway.classify("exit", "hosted", 10)
+    assert response["attempts"] == statuses
+    assert seen == [(gateway.request_bytes("exit", "hosted"), 10)] * len(statuses)
+    assert "private" not in json.dumps(response)
+
+
+def _closed(pulse):
+    row = open_case(pulse)
+    proof = b"synthetic error"
+    Planfile(str(pulse.root)).complete_ticket(
+        "PLF-001", actor="agent:codex", result=decision(row, proof)
+    )
+    pulse.sync(tickets=True)
+    row = pulse.record(row["card"])
+    pulse.review(dict(decision(row, proof), reviewer="pilot"), proof)
+    pulse.sync(tickets=True)
+    return pulse.record("PLF-001")
+
+
+def test_pilot_approval_boundary_and_preview(pulse, capsys):
+    row = open_case(pulse)
+    with pytest.raises(PulseError, match="completed_review_required"):
+        pilot(pulse, row["card"], example="exit")
+    Planfile(str(pulse.root)).complete_ticket("PLF-001", actor="agent:codex")
+    pulse.sync(tickets=True)
+    with pytest.raises(PulseError, match="completed_review_required"):
+        pilot(pulse, row["card"], example="exit")
+    pulse.review(dict(decision(pulse.record(row["card"]), b"proof"), reviewer="pilot"), b"proof")
+    pulse.sync(tickets=True)
+    assert main(["--store", str(pulse.root), "pilot", "PLF-001", "--example", "exit"]) == 0
+    preview = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert not preview["executed"] and preview["authority"] == "none"
+    assert not (pulse.root / "pilots").exists()
+    for args in ({"timeout": 61}, {"trial": 0}, {"transport_name": "arbitrary"}):
+        with pytest.raises(PulseError):
+            pilot(pulse, "PLF-001", example="exit", **args)
+    assert pulse.verify(links=True)["tickets"] == 1
+
+
+def _post(url, data, headers):
+    request = urllib.request.Request(url, transport.encode(data), headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=10) as response:
+        return response.read(4096)
+
+
+def test_pilot_loopback_single_use():
+    with transport.endpoint(lambda body: (b"ok", "text/plain"), opencode=True) as (
+        base,
+        token,
+        state,
+    ):
+        url = base + "/chat/completions"
+        with pytest.raises(urllib.error.HTTPError):
+            _post(url, {}, {"Authorization": "Bearer wrong"})
+        assert state["calls"] == 0
+        headers = {"Authorization": "Bearer " + token}
+        assert _post(url, {}, headers) == b"ok"
+        with pytest.raises(urllib.error.HTTPError):
+            _post(url, {}, headers)
+        assert state["calls"] == 2
+
+
+def test_pilot_worker_minimal_input(tmp_path):
+    result = transport._run(
+        [sys.executable, "-IB", "-c", "import sys; print(sys.stdin.read())"],
+        tmp_path,
+        {},
+        5,
+        {"reply": "A"},
+    )
+    assert result == {"reply": "A"}
+    with pytest.raises(PulseError, match="too_large"):
+        transport._run([sys.executable], tmp_path, {}, 5, {"text": "x" * 4096})
+
+
+@pytest.mark.parametrize(("letter", "passed"), [("C", True), ("A", False), (None, False)])
+def test_pilot_delegated_review_and_reuse(pulse, tmp_path, monkeypatch, letter, passed):
+    source = _closed(pulse)
+    for name in ("python", "koru", "oqllm", "opencode"):
+        tool = tmp_path / name
+        tool.touch(mode=0o700)
+    monkeypatch.setattr(transport.shutil, "which", lambda name: str(tmp_path / name))
+    monkeypatch.setenv("OQLLM_API_KEY", "test-only-private")
+    calls = []
+
+    def fake_run(command, cwd, env, seconds, job=None):
+        stage = command[-1] if job else "provider"
+        calls.append(stage)
+        if stage == "provider":
+            assert env["OQLLM_API_KEY"] == "test-only-private"
+            assert command[-4:] == ["exit", "local", "50", "3"]
+            assert "PLF-" not in str(command) and "never-copy" not in str(command)
+            if letter is None:
+                return {"attempts": ["rejected"]}
+            return {
+                "attempts": ["timeout", "ok"],
+                "model": gateway.WIRE,
+                "provider": "openrouter",
+                "choice": letter,
+                "response_sha256": "a" * 64,
+            }
+        assert "test-only-private" not in str(env)
+        if stage == "agent":
+            config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            assert config["tools"] == {"*": False} and config["permission"] == {"*": "deny"}
+            options = config["provider"]["oqllm"]["options"]
+            data = {
+                "messages": [
+                    {"role": "system", "content": "never-copy"},
+                    {"role": "user", "content": job["prompt"]},
+                ],
+                "model": gateway.ROUTES["local"],
+                "stream": True,
+            }
+            payload = _post(
+                options["baseURL"] + "/chat/completions",
+                data,
+                {"Authorization": "Bearer " + options["apiKey"]},
+            )
+            assert payload.endswith(b"data: [DONE]\n\n")
+            return {
+                "answer": json.loads(payload.splitlines()[0][6:])["choices"][0]["delta"]["content"]
+            }
+        assert stage == "develop"
+        plan = Planfile(str(cwd))
+        ticket = plan.get_ticket(job["ticket"], repair_index=False)
+        if job["repeat"]:
+            return {"skipped": ticket.status.value == "done"}
+        assert ticket.status.value == "open" and not ticket.files
+        try:
+            note = _post(job["endpoint"], job["body"], {}).decode()
+        except urllib.error.HTTPError:
+            return {"done": False}
+        plan.complete_ticket(job["ticket"], actor="agent:codex", note=note)
+        return {"done": True}
+
+    monkeypatch.setattr(transport, "_run", fake_run)
+    args = {
+        "example": "exit",
+        "execute": True,
+        "tools": tmp_path / "python",
+        "transport_name": "local",
+    }
+    result = pilot(pulse, source["card"], **args)
+    assert result["passed"] is passed and result["authority"] == "none"
+    assert result["attempts"] == (["timeout", "ok"] if letter else ["rejected"])
+    assert "private" not in json.dumps(result)
+    if letter:
+        assert result["recorded"] and result["replay_skipped"]
+        assert result["matched"] is passed
+    assert pulse.record("PLF-001") == source
+    again = pilot(pulse, source["card"], **args)
+    assert again == dict(result, reused=True)
+    assert calls == ["develop", "agent", "provider"] + (["develop"] if letter else [])
+    directory = pulse.root / "pilots" / result["run"]
+    events = (directory / "events.jsonl").read_bytes().splitlines()
+    assert detect(events[0])[0].signal == ("execution_timeout" if letter else "operation_failed")
+    assert (detect(events[-1])[0].signal is None) == passed
+    if letter == "A":
+        assert detect(events[-1])[0].signal == "diagnosis_conflict"
+    with Pulse(tmp_path / "audit") as audit:
+        assert audit.feed(events)["created"] >= 1
+        assert audit.feed(events)["replayed"] == len(events)
+    (directory / "events.jsonl").write_text("tampered")
+    with pytest.raises(PulseError, match="pilot_changed"):
+        pilot(pulse, source["card"], **args)
+    assert calls.count("provider") == 1
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash",
+        "openrouter/deepseek/deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    ],
+)
+def test_pilot_preserves_known_spellings(model):
+    assert gateway.decode(_response(model=model), {}, "hosted")["model"] == model
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _response(role="tool"),
+        _response(model="deepseek-v4.1-flash-1018"),
+        _response().replace(b'"model":', b'"model":"alias","model":'),
+    ],
+)
+def test_pilot_rejects_ambiguous_identity(bad):
+    with pytest.raises(ValueError):
+        gateway.decode(bad, {}, "hosted")
+
+
+def test_pilot_failure_budget(monkeypatch):
+    waits = []
+
+    def slow(*args):
+        raise TimeoutError("do not expose the exception")
+
+    monkeypatch.setattr(gateway, "_local", slow)
+    monkeypatch.setattr(gateway.time, "sleep", waits.append)
+    monkeypatch.setenv("OQLLM_MODEL", gateway.ROUTES["local"])
+    assert gateway.classify("armed", "local", 50) == {"attempts": ["timeout"] * 3}
+    assert len(waits) == 2 and waits[1] > waits[0]
+    with pytest.raises(ValueError, match="unconfigured"):
+        gateway.classify("armed", "hosted", 50)
+
+
+def test_pilot_interrupted_run_and_symlinks(pulse, tmp_path):
+    source = _closed(pulse)
+    preview = pilot(pulse, source["card"], example="exit")
+    root = pulse.root / "pilots"
+    root.mkdir(mode=0o700)
+    path = root / preview["run"]
+    path.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(PulseError, match="unsafe_pilot_directory"):
+        pilot(pulse, source["card"], example="exit", execute=True)
+    path.unlink()
+    path.mkdir(mode=0o700)
+    with pytest.raises(PulseError, match="pilot_incomplete"):
+        pilot(pulse, source["card"], example="exit", execute=True)
+    assert not list(path.iterdir())
+    assert preview["run"] != pilot(pulse, source["card"], example="exit", trial=2)["run"]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "upstream",
+        "unreachable",
+        "timeout",
+        "rate_limit",
+        "rejected",
+        "worker",
+        "model",
+        "provider",
+        "invalid",
+        "unconfigured",
+        "transport",
+    ],
+)
+def test_pilot_explicit_fallback_only_for_transport(monkeypatch, first):
+    attempts = []
+
+    def respond(root, tools, example, transport_name, timeout, limit):
+        attempts.append((transport_name, limit))
+        if transport_name == "hosted":
+            return {"attempts": [first]}
+        return {
+            "attempts": ["timeout", "ok"],
+            "choice": "B",
+            "model": gateway.WIRE,
+            "provider": "openrouter",
+            "response_sha256": "a" * 64,
+        }
+
+    monkeypatch.setattr(transport, "_opinion", respond)
+    result = {}
+    if first in {"upstream", "unreachable", "timeout"}:
+        transport._resolve(None, None, "alert", "hosted-then-local", 50, result)
+        assert result["served_by"] == "local"
+        assert result["attempt_gateways"] == ["hosted", "local", "local"]
+        assert result["attempts"] == [first, "timeout", "ok"]
+        assert attempts == [("hosted", 1), ("local", 2)]
+    else:
+        with pytest.raises(PulseError, match="unavailable"):
+            transport._resolve(None, None, "alert", "hosted-then-local", 50, result)
+        assert attempts == [("hosted", 1)]
+        assert "served_by" not in result
+
+
+def test_pilot_valid_hosted_reply_has_no_local_fallback(monkeypatch):
+    def respond(root, tools, example, transport_name, timeout, limit):
+        assert (transport_name, limit) == ("hosted", 1)
+        return {
+            "attempts": ["ok"],
+            "choice": "B",
+            "model": "deepseek-v4.1-flash-1017",
+            "provider": "unverified",
+            "response_sha256": "a" * 64,
+        }
+
+    monkeypatch.setattr(transport, "_opinion", respond)
+    result = {}
+    transport._resolve(None, None, "alert", "hosted-then-local", 50, result)
+    assert result["served_by"] == "hosted" and result["attempt_gateways"] == ["hosted"]
+    assert result["provider"] == "unverified"
+
+
+def test_pilot_reject_excess_or_fabricated_attempts(monkeypatch):
+    for statuses in (["ok", "ok"], ["rejected", "ok"], ["upstream", "upstream"], [], ["private"]):
+
+        def respond(*args, expected=statuses):
+            return {"attempts": expected}
+
+        monkeypatch.setattr(transport, "_opinion", respond)
+        with pytest.raises(PulseError, match="invalid_attempts"):
+            transport._resolve(None, None, "armed", "hosted-then-local", 50, {})
+
+
+@pytest.mark.parametrize(
+    ("original", "choice", "verdict", "signal"),
+    [
+        ("event_invalid", "C", "corrected", "operation_failed"),
+        ("operation_failed", "C", "confirmed", "operation_failed"),
+        ("operation_failed", "B", "corrected", "event_invalid"),
+        ("event_invalid", "B", "confirmed", "event_invalid"),
+        ("artifact_digest", "D", "confirmed", "artifact_digest"),
+        ("operation_failed", "A", "false_positive", None),
+        ("operation_failed", "E", "inconclusive", None),
+    ],
+)
+def test_one_evidence_class_cannot_mean_two_different_verdicts(original, choice, verdict, signal):
+    from wellpulse.pilot import diagnosis
+
+    assert diagnosis(original, choice) == (verdict, signal)

@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "wellpulse",
   "kind": "information",
-  "version": 1,
+  "version": 2,
   "title": "Operating the sensor and reviewing diagnoses",
   "status": "draft",
   "owner": "semcod/wellpulse",
@@ -11,10 +11,14 @@
   "created": "2026-12-17",
   "updated": "2026-12-17",
   "review_after": "2027-03-17",
-  "source_revision": "45b06c830dc97123c0ebdb251c78f93889d7b241",
+  "source_revision": "cedfe7450ea3288d5a0bf11f4a3d5747f564ba58",
   "affected_repositories": ["semcod/wellpulse"],
   "evidence": [
     "repo://semcod/wellpulse/tests/test_wellpulse.py",
+    "repo://semcod/wellpulse/src/wellpulse/pilot.py",
+    "repo://semcod/wellpulse/src/wellpulse/_pilot_gateway.py",
+    "repo://semcod/wellpulse/src/wellpulse/_pilot_worker.py",
+    "repo://semcod/wellpulse/src/wellpulse/_pilot_transport.py",
     "repo://semcod/wellpulse/.github/workflows/wellpulse.yml",
     "https://github.com/wellmanifest/live/blob/68909afe117c45e15ffe0fd77de28e3aeec58f5c/models/live.schema.json",
     "https://github.com/semcod/welllint/blob/87642b11df1aee8f7081eb7debf3c9d3fc930c8b/docs/information/welllint.md"
@@ -157,11 +161,110 @@ can close a ticket or change a rule. The CLI returns 0 for successful work,
 1 for an unmet expectation, incomplete opinion or sync failure, and 2 for
 invalid inputs or operational errors.
 
+### Replay a reviewed case through Willman
+
+`pilot` checks how a separate advisory worker handles a previously reviewed
+case. It requires a verified ticket in `done` and an evidence-backed local
+review. Pick a built-in example that describes the same question. The worker selects an observed class. Code compares it with the original
+detector signal to derive a verdict. The grader then checks the verdict
+and class against the separate review. It does
+not train a model, open a repository for editing or grant repair authority.
+
+| Example | What the worker is asked to interpret |
+| --- | --- |
+| `armed` | A trigger entered its documented initial state. |
+| `alert` | A valid sensor event accompanied a failed job. |
+| `malformed` | A record failed JSON parsing. |
+| `exit` | A reported failure reproduced with exit code 1. |
+| `checksum` | Independent verification reproduced a checksum mismatch. |
+| `unproven` | A report lacks supporting evidence. |
+
+The default preview makes no network call. Inspect the exact public example,
+route and request digest first. A real run may incur provider charges. Set
+`TOOLS_PYTHON` to the absolute path of a separately trusted Python interpreter
+with Willman, its `willman_ops` adapter, Koru, Planfile, TiLLM and OQLLM.
+The sibling `koru` and `oqllm` executables and a trusted `opencode` on PATH
+are required. The local gateway also needs SubLLM with configured OpenRouter
+access. The pilot used Willman 0.3.5, Koru 0.1.461, Planfile 0.1.129,
+TiLLM 0.1.44 and OpenCode 1.19.6. Test replacement versions in isolation.
+
+```sh
+wellpulse --store "$store" pilot "$REFERENCE" --example exit --gateway hosted-then-local
+wellpulse --store "$store" pilot "$REFERENCE" --example exit --gateway hosted-then-local \
+  --tools-python "$TOOLS_PYTHON" --execute
+```
+
+| Selected gateway | Attempt budget and identity |
+| --- | --- |
+| `hosted` (default) | Up to three requests to `https://api.oqllm.com` with `openrouter/deepseek/deepseek-v4.1-flash`. If the relay omits the provider header, the receipt says `unverified`. |
+| `local` | Up to three requests via the official local OQLLM server and `subactor-proxy/deepseek-flash`. Require OpenRouter and `deepseek/deepseek-v4.1-flash` in its routing headers. |
+| `hosted-then-local` | One hosted attempt. Only a timeout, connection or DNS failure, or HTTP 502, 503 or 504 permits up to two local attempts. |
+
+The gateway runs under `oqllm run exec`. Only known spellings of DeepSeek
+V4.1 Flash, including the `-1017` revision, are accepted. Each receipt keeps
+the returned model, provider evidence and actual gateway for each attempt.
+Authentication errors, rate limits, ambiguous replies and unexpected models
+stop the run. The default per-attempt limit is 50 seconds. Set `--timeout`
+between 5 and 60 seconds. Retries can incur additional usage if a timed-out
+request reached the provider.
+
+Each run has its own private Planfile. Willman dispatches a single API
+ticket through Koru. A temporary authenticated loopback endpoint invokes
+TiLLM and OpenCode with separate home and cache directories, tools denied
+and project configuration disabled. The adapter reconstructs one fixed
+question. Only that question and its choices reach the provider. The worker
+cannot submit event text, raw logs, ticket contents or a custom endpoint.
+The local toolchain is trusted. Its isolation settings provide no OS sandbox.
+
+Success requires agreement with the review, exactly one recorded opinion,
+a completed child ticket and a second submission skipped by Willman. Check
+`passed` even if the child task reached `done`. A mismatched example can
+produce `diagnosis_conflict` even when the model read its own example
+correctly. Always check the example selection first. A blocked request
+supplies no diagnosis.
+
+The private `pilots/<run>/` directory holds `result.json`, `events.jsonl`,
+the child queue and tool state. Keep it outside published artifacts. The
+run identifier binds the example, request, review revision, gateway and
+trial. Repeating the same invocation verifies its saved outcome without an
+additional model call. An interrupted or damaged run fails closed. Inspect
+it before deliberately requesting another trial with `--trial 2`. Deliver
+its URI Bus records to a separate private sensor, using the returned `run`
+value and an empty or existing audit store.
+
+```sh
+wellpulse --store "$AUDIT" ingest --source "$store/pilots/$RUN/events.jsonl" --tickets
+wellpulse --store "$AUDIT" summary
+```
+
+A clean run produces a success observation and no incident. Run `verify --links`
+when the audit contains cases. For a conflict, verify the original version,
+repeat the matching example and attach both evidence digests to the new
+review. Apply the same review process as for any other ticket. Replaying a
+known observation must leave the number of cases unchanged.
+
+### Pilot controls
+
+The first delegated checks exposed two mistakes. A worker could recognize
+a failed operation yet confirm an earlier label for invalid input. It could
+also mistake a normal trigger state for malformed telemetry. The fixed
+examples describe the observation without a suggested verdict. The worker
+selects a class and the comparison uses the original signal.
+
+On 2026-12-17 two consecutive trials of `alert`, `armed`, `exit` and
+`checksum` matched all eight reviewed expectations. Each child stored one
+answer and skipped its repeat. Six requests returned
+`deepseek-v4.1-flash-1017` on the hosted route. Two used the local OQLLM
+gateway after HTTP 502 and reported `deepseek/deepseek-v4.1-flash` on
+OpenRouter. Both earlier conflicts passed a separate review with matching
+repeat evidence. Transport failures remain separate incidents. This small
+control set establishes replay behavior for these examples only.
+
 ### Adoption policy
 
 ```dsl
 DOCUMENT WELLPULSE_ADOPTION
-VERSION 1
+VERSION 2
 MODE STRICT
 PURPOSE "Check detector adoption and declared verification"
 POLICY "semcod.welllint/standard/v1"

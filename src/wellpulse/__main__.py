@@ -32,6 +32,7 @@ def parser():
         "regressions",
         "assess",
         "pending",
+        "pilot",
     ):
         cmd = commands.add_parser(name)
         if name in {"watch", "ingest", "sync", "advise", "review", "pending"}:
@@ -52,7 +53,18 @@ def parser():
                 "--cycles", type=int, default=0, help="0 runs in foreground until interrupted"
             )
             cmd.add_argument("--interval", type=float, default=2)
-        if name in {"advise", "assess", "show"}:
+        if name == "pilot":
+            from ._pilot_gateway import EXAMPLES, PLANS
+
+            cmd.add_argument("--example", choices=sorted(EXAMPLES), required=True)
+            cmd.add_argument("--gateway", choices=sorted(PLANS), default="hosted")
+            cmd.add_argument("--tools-python", type=Path)
+            cmd.add_argument("--timeout", type=int, default=50)
+            cmd.add_argument("--trial", type=int, default=1)
+            cmd.add_argument(
+                "--execute", action="store_true", help="run a separate advisory ticket"
+            )
+        if name in {"advise", "assess", "show", "pilot"}:
             cmd.add_argument("reference")
         if name in {"advise", "pending"}:
             cmd.add_argument("--timeout", type=float, default=85)
@@ -137,6 +149,21 @@ def _dispatch(pulse, args):
         ensure(1 <= args.limit <= 10000, "invalid_sync_limit")
     if command in {"watch", "ingest"}:
         return _observe(pulse, args)
+    if command == "pilot":
+        from .pilot import pilot
+
+        result = pilot(
+            pulse,
+            args.reference,
+            example=args.example,
+            tools=args.tools_python,
+            transport_name=args.gateway,
+            timeout=args.timeout,
+            trial=args.trial,
+            execute=args.execute,
+        )
+        _emit(result)
+        return int(args.execute and not result["passed"])
     if command == "summary":
         result = pulse.summary()
     elif command == "show":

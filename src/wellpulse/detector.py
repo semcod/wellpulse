@@ -101,6 +101,8 @@ def _signal(source, status, code, failure):
         return "artifact_digest"
     if code in {"PKG-VERSION", "PKG-NPM", "PKG-UV", "PKG-CARGO"} or "VERSION_DRIFT" in code:
         return "version_drift"
+    if source == "oqllm" and code == "PILOT_MISMATCH":
+        return "diagnosis_conflict"
     if code.startswith(("GOV-", "CI-", "PKG-")):
         return "missing_governance"
     if code.startswith(("STD-", "POLICY-", "DSL-", "REG-")):
