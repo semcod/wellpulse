@@ -1,0 +1,31 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-001",
+  "summary": "Connect URI Bus observations to reviewed Planfile diagnostics",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-001/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/wellpulse.yml",
+    ".governance/docs.json",
+    "docs/README.md",
+    "docs/information/wellpulse.md",
+    "goal.yaml",
+    "pyproject.toml",
+    "src/wellpulse/**",
+    "tests/test_wellpulse.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null
+}
