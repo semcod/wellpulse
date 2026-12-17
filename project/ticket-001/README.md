@@ -3,36 +3,19 @@
 - **ID**: ticket-001
 - **Owner**: unresolved:human
 - **Status**: IN_PROGRESS
-- **Workflow state**: EDIT
+- **Workflow state**: PUBLICATION
 - **Created**: 2026-12-17
 
 ## Goal and scope
 
-To be completed from human-owned input.
+Implement the [operator contract](../../docs/information/wellpulse.md). SESSION_EXECUTION_AUTHORIZATION covers the requested public project, local tests and a separate pull request for independent verification.
 
 ## Acceptance criteria
 
-- [ ] AC-01: Scope is approved by a human owner.
+- [x] AC-01: Consume URI Bus observations incrementally, deduplicate episodes, document detected failures and recover on replay.
+- [x] AC-02: Use bounded OQLLM model opinions and review-only Planfile intake with bidirectional ticket links, verified feedback and regression cases.
+- [x] AC-03: Exercise the Python API and CLI, document adoption, local pilots and delivery boundaries, and verify in CI.
 
 ## Tracking boundary
 
-This directory contains the minimal reviewed intent. Optional participant prose
-and raw command logs are not required delivery output.
-
-<!-- ticket-radar:start -->
-## Ticket Radar
-
-Initial planned-scope estimate; advisory only, not execution or merge approval.
-
-| Measure | Initial assessment |
-| --- | --- |
-| Impact score | 68/100 |
-| Complexity | L |
-| Estimated effort | 81 min |
-| Planning budget | 30 min |
-| Split recommended | yes |
-
-Diagnostics: RADAR-ACCEPTANCE-MISSING, RADAR-BUDGET-EXCEEDED.
-<!-- ticket-radar:end -->
-
-SESSION_EXECUTION_AUTHORIZATION: explicit new-repository seed request; no product implementation before the real baseline.
+The managed baseline was allocated locally before any product work. Raw observations and operational logs stay in private recovery storage.

@@ -1,0 +1,15 @@
+version: '1.0'
+project:
+  name: wellpulse
+  type: [python]
+  description: Link URI Bus signals and diagnostic reviews
+versioning:
+  strategy: semver
+  files:
+    - VERSION
+    - pyproject.toml:version
+publishing:
+  enabled: false
+strategies:
+  python:
+    publish_enabled: false

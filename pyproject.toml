@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wellpulse"
+version = "0.1.0"
+description = "Review URI Bus anomalies with Planfile, Wellmanifest Live and optional OQLLM opinions"
+readme = "docs/information/wellpulse.md"
+requires-python = ">=3.11"
+dependencies = [
+  "wellman>=0.23.7,<0.25",
+  "planfile>=0.1.129,<0.2",
+  "wellmanifest-live @ https://github.com/wellmanifest/live/archive/68909afe117c45e15ffe0fd77de28e3aeec58f5c.zip#sha256=59177d9c63762c0b5bb7776b852d8106c4e766460cb571eb0d176226837e031a",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[project.urls]
+Repository = "https://github.com/semcod/wellpulse"
+
+[project.scripts]
+wellpulse = "wellpulse.__main__:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["wellpulse"]
+
+[tool.pytest.ini_options]
+addopts = "-p wellmanifest_governance"
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.wellmanifest]
+standard = "0.20.176"
+revision = "fbb3607dee7f8048f9b960e6d38a3d64dfb49949"
+gate = "project/governance-check.sh"
+
+[tool.ruff]
+line-length = 100

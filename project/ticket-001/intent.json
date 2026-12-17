@@ -24,8 +24,120 @@
   "forbiddenPaths": [
     "project/ticket-*/user-*.md"
   ],
-  "stacks": [],
+  "stacks": [
+    "python"
+  ],
   "dependsOn": [],
   "conflictsWith": [],
-  "integrationTicket": null
+  "integrationTicket": null,
+  "placement": {
+    "home": "semcod",
+    "runtimeOwner": "semcod",
+    "shape": "both",
+    "adopt": [
+      "wellmanifest/new-project",
+      "wellmanifest/docs",
+      "wellmanifest/logs",
+      "wellmanifest/uribus",
+      "wellmanifest/report",
+      "wellmanifest/policy-dsl",
+      "wellmanifest/planfile",
+      "wellmanifest/wellman",
+      "wellmanifest/live"
+    ]
+  },
+  "delivery": {
+    "acceptedBaseSha": "45b06c830dc97123c0ebdb251c78f93889d7b241",
+    "targetBranch": "main",
+    "outcome": "Detect and explain anomalies as work proceeds and use reviewed feedback from Planfile to correct the diagnosis and its documentation.",
+    "nonGoals": [
+      "No automatic repair, execution grants, public logs or arbitrary code from events.",
+      "No credentials, shared queue mutations, registry publication or self-approval."
+    ],
+    "complexity": "L",
+    "estimatedMinutes": 115,
+    "budgets": {
+      "maxAffectedComponents": 4,
+      "maxImplementationFiles": 15,
+      "maxPublicInterfaceChanges": 3,
+      "maxRuntimeDependencies": 3
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Keep local evidence and a durable outbox. Couple deterministic detectors to bounded model advisers and sync linked tickets and drafts without granting repair authority.",
+      "components": [
+        {
+          "name": "sensor",
+          "paths": [
+            "src/wellpulse/**",
+            "pyproject.toml"
+          ]
+        },
+        {
+          "name": "verification",
+          "paths": [
+            "tests/test_wellpulse.py"
+          ]
+        },
+        {
+          "name": "delivery",
+          "paths": [
+            ".github/workflows/wellpulse.yml",
+            "goal.yaml"
+          ]
+        },
+        {
+          "name": "guide",
+          "paths": [
+            ".governance/docs.json",
+            "docs/README.md",
+            "docs/information/wellpulse.md"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Wellpulse Python API and CLI",
+        "URI Bus to Live record projection",
+        "Planfile ticket and documentation bridge"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert through independent review. Preserve existing ticket history and evidence in operator-controlled storage."
+    },
+    "runtimeDependencies": [
+      "wellmanifest-live",
+      "wellman",
+      "planfile"
+    ],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Consume URI Bus observations incrementally, deduplicate episodes, document detected failures and recover on replay."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Use bounded OQLLM model opinions and review-only Planfile intake with bidirectional ticket links, verified feedback and regression cases."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py",
+          "./project/governance-check.sh",
+          "wellman check --json"
+        ],
+        "evidence": "Exercise the Python API and CLI, document adoption, local pilots and delivery boundaries, and verify in CI."
+      }
+    ]
+  }
 }

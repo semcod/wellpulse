@@ -1,0 +1,7 @@
+{
+  "schema": "wellmanifest.docs/adoption/v1",
+  "repository": "semcod/wellpulse",
+  "standard": "wellmanifest/docs",
+  "source_revision": "b536d012cde20a27fbc9ff2b3dfc8c80bfc075a0",
+  "policy_sha256": "fac05e720ec49370ba393e817a4a03b895d7ed33828e09b3420f9fcfb09264b0"
+}

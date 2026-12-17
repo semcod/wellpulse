@@ -1,0 +1,46 @@
+name: Wellpulse
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Linked cases and diagnosis feedback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      WELLMANIFEST_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+      WELLLINT_RUNTIME: ${{ github.workspace }}/.subactor/cache/welllint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the detector and pinned tools
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --timeout 90 --retries 3 '.[test]' 'wellman==0.23.7' 'planfile==0.1.129' 'welllint @ https://codeload.github.com/semcod/welllint/zip/87642b11df1aee8f7081eb7debf3c9d3fc930c8b#sha256=06e0b32936f1455af5bd785adbf893c105a4c26ca7fe4197207b4301da19812f'
+          for attempt in 1 2 3
+          do
+            if welllint prepare --download
+            then
+              break
+            fi
+            test "$attempt" -lt 3
+          done
+      - name: Verify the installed command, negative controls and admission policy
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python -m pip check
+          wellpulse --version
+          python -m pytest -q
+          wellman check --json
+          test -n "$WELLMANIFEST_BASE_SHA"
+          welllint check --mode all --repo "$GITHUB_REPOSITORY" --base "$WELLMANIFEST_BASE_SHA" --json
