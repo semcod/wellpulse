@@ -98,7 +98,7 @@ def _decision(name, timeout):
     return 0
 
 
-def _execute(args, timeout):
+def _execute(args, timeout, *, cwd=None, environment=None, job=None):
     # The CLI resolves credentials itself. No key is placed on the command line.
     names = (
         "PATH",
@@ -114,16 +114,24 @@ def _execute(args, timeout):
     )
     env = {k: os.environ[k] for k in names if k in os.environ}
     env.update(OQLLM_API=API, PYTHONDONTWRITEBYTECODE="1")
+    if environment is not None:
+        env = environment
+    if job is not None:
+        ensure(len(job) <= 4096, "worker_input_too_large")
     deadline = time.monotonic() + timeout
     with subprocess.Popen(
         args,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if job is None else subprocess.PIPE,
+        cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
         start_new_session=True,
     ) as process:
         try:
+            if job is not None:
+                process.stdin.write(job)
+                process.stdin.close()
             raw = bytearray()
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
@@ -139,6 +147,8 @@ def _execute(args, timeout):
                         return ("ok", bytes(raw).strip()) if rc == 0 else ("unavailable", b"")
                     raw.extend(chunk)
                 return "invalid", b""
+        except BrokenPipeError:
+            return "unavailable", b""
         except subprocess.TimeoutExpired:
             return "timeout", b""
         finally:
