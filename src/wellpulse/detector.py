@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 from wellmanifest_live.operations.check import canonical, digest
 
+from .observation import evaluation_outcome, reconciliation_blocked, select
+
 BUS = "uritime.uribus.record/v1"
 URT = "uritime.urtlog.record/v2"
 AUDIT = "uritime.uribus.continuous-audit/v1"
@@ -51,6 +53,8 @@ class Event:
     source: str
     signature: str
     signal: str | None
+    basis: str = "catalog"
+    outcome: str | None = None
 
 
 def _unique(items):
@@ -190,7 +194,15 @@ def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> lis
             or meta.get("reason_code")
             or meta.get("reason")
         ).upper()
-        failure = _string(meta.get("failure_class"))
+        raw_failure = meta.get("failure_class", "")
+        failure = _string(raw_failure)
+        declared = evaluation_outcome(who, activity, route, status, meta)
+        if (
+            kind == URT
+            and who == "validator-agent"
+            and reconciliation_blocked(row, route, meta, at)
+        ):
+            declared = "blocked"
         outcome = _string(meta.get("outcome")).lower()
         if (
             outcome
@@ -202,16 +214,24 @@ def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> lis
             return [Event(event_id, fingerprint, at, observer, "", None)]
         # A failed reconciliation can report an upstream check blocking the review.
         # Keep the actual verifier's failure and any specific failure class intact.
-        if (
+        waiting = (
             who == "validator-agent"
             and status in {"failed", "error"}
             and code == "CI_BLOCKED"
             and _string(meta.get("reason")).lower() == "ci_blocked"
             and _string(meta.get("reconcile_status")).lower() == "blocked"
-            and not failure
-        ):
+            and raw_failure == ""
+        )
+        if waiting:
             status = "blocked"
         signal = _signal(who, status, code, failure)
+        if (
+            declared in ("blocked", "canceled")
+            and signal in ("operation_failed", "verification_failed")
+            and raw_failure in ("", "none", "unknown")
+        ):
+            signal = "operation_blocked"
+        basis = select(who, activity, status, raw_failure, declared, waiting, signal)
         repo = _string(row.get("repository") or meta.get("repository"))
         # Ignore volatile attempts, run IDs and Git revisions when grouping an episode.
         detail = (
@@ -219,7 +239,7 @@ def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> lis
         )
         stable = detail or meta.get("target_urn") or meta.get("pull_request") or route
         signature = digest([who, repo, signal, code, failure, stable])
-        return [Event(event_id, fingerprint, at, observer, signature, signal)]
+        return [Event(event_id, fingerprint, at, observer, signature, signal, basis, declared)]
     except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
         return [invalid(fingerprint, received)]
 

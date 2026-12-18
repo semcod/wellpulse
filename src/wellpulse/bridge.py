@@ -14,6 +14,7 @@ from planfile import Planfile
 from planfile.proposals import admit
 from wellmanifest_live.operations.check import REASONS, canonical, digest
 
+from .observation import TEXT
 from .store import PulseError, ensure
 
 LIVE = "https://github.com/wellmanifest/live/blob/68909afe117c45e15ffe0fd77de28e3aeec58f5c"
@@ -253,6 +254,14 @@ def _card(pulse, row, hits):
                 case.append(
                     f"Unverified ticket suggestion · {binding['suggested']['verdict']}. Review the draft."
                 )
+    observed = pulse.observation(cid)
+    details = []
+    if observed["outcome"]:
+        details.append(f"- Reported outcome `{observed['outcome']}` in the first record")
+    if observed["basis"] in TEXT:
+        details.append("- Adviser input from the first observation · " + TEXT[observed["basis"]])
+    elif observed["basis"] == "catalog":
+        details.append("- Adviser input from the catalog description of the proposed signal")
     case += [
         "",
         "## Observation",
@@ -261,6 +270,7 @@ def _card(pulse, row, hits):
         f"- Original signal {row['signal']} · episode {row['episode']} · observations {hits}",
         f"- First observation in UTC microseconds {row['observed_at_us']}",
         f"- Evidence SHA-256 {row['evidence_sha256']}",
+        *details,
         "",
         "## Proposed explanation",
         "",

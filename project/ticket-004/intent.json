@@ -1,0 +1,141 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-004",
+  "summary": "Separate observed outcomes from detector labels and test blinded model classifications",
+  "workstream": "integration",
+  "classification": {
+    "kind": "FEATURE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-004/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "docs/information/wellpulse.md",
+    "pyproject.toml",
+    "src/wellpulse/__main__.py",
+    "src/wellpulse/bridge.py",
+    "src/wellpulse/challenge.py",
+    "src/wellpulse/detector.py",
+    "src/wellpulse/observation.py",
+    "src/wellpulse/provider.py",
+    "src/wellpulse/store.py",
+    "tests/test_wellpulse.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [
+    "python"
+  ],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "cc57a84859367914441737023598757a6e3d1495",
+    "targetBranch": "main",
+    "outcome": "Keep the evaluated outcome separate from the failure cause, supply independent closed observations to the two model advisers and measure first-pass and retry behavior on the public Live challenge.",
+    "nonGoals": [
+      "No raw event text or ticket details in questions. No changes to the deployment, provider models or shared Planfile.",
+      "No release, automated acceptance or rewrite of previous case history."
+    ],
+    "complexity": "L",
+    "estimatedMinutes": 105,
+    "budgets": {
+      "maxImplementationFiles": 11,
+      "maxAffectedComponents": 5,
+      "maxPublicInterfaceChanges": 3,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Persist only fixed observation codes bound to the first evidence digest, separate failed evaluations from blocked work and retain established specific causes. Use bounded fixed questions without passing source text or inferred labels. Test the same runtime on the pinned public questions, with explicit execution and no automatic verdict.",
+      "components": [
+        {
+          "name": "evidence",
+          "paths": [
+            "src/wellpulse/bridge.py",
+            "src/wellpulse/detector.py",
+            "src/wellpulse/observation.py",
+            "src/wellpulse/store.py"
+          ]
+        },
+        {
+          "name": "advisers",
+          "paths": [
+            "src/wellpulse/__main__.py",
+            "src/wellpulse/challenge.py",
+            "src/wellpulse/provider.py"
+          ]
+        },
+        {
+          "name": "verification",
+          "paths": [
+            "tests/test_wellpulse.py"
+          ]
+        },
+        {
+          "name": "guide",
+          "paths": [
+            "docs/information/wellpulse.md"
+          ]
+        },
+        {
+          "name": "version",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [
+        "Observed task outcome and model input provenance in local cases",
+        "Verified synthetic question runner",
+        "Summary of advice availability and evidence coverage"
+      ],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert through independent review. Preserve private ledgers, older evidence and the additive observation table in the trusted store."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Recover blocked outcomes in the URTLog evaluation envelope without discarding a specific failure or changing prior ledgers."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Bind model requests to closed observations where supported. Preserve previous opinions and links, distinguish the catalog fallback and reject tampering without exposing private data."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Accept only the pinned synthetic challenge, require explicit opt-in for provider calls, retain failed first attempts and verify results in the independent offline scorer."
+      },
+      {
+        "criterion": "AC-04",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py",
+          "./project/governance-check.sh",
+          "wellman check --json"
+        ],
+        "evidence": "Check the installed library, guide, local and offline executor behavior with controlled replay and negative tests."
+      }
+    ]
+  }
+}

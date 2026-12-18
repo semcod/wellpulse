@@ -3,17 +3,24 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "wellpulse",
   "kind": "information",
-  "version": 3,
+  "version": 4,
   "title": "Operating the sensor and reviewing diagnoses",
   "status": "draft",
   "owner": "semcod/wellpulse",
   "scope": "repository",
   "created": "2026-12-17",
-  "updated": "2026-12-17",
-  "review_after": "2027-03-17",
-  "source_revision": "ea91433db8e5560b422d928df1de505cf6f3d8a9",
+  "updated": "2026-12-18",
+  "review_after": "2027-03-18",
+  "source_revision": "cc57a84859367914441737023598757a6e3d1495",
   "affected_repositories": ["semcod/wellpulse"],
   "evidence": [
+    "repo://semcod/wellpulse/src/wellpulse/observation.py",
+    "repo://semcod/wellpulse/src/wellpulse/store.py",
+    "repo://semcod/wellpulse/src/wellpulse/bridge.py",
+    "repo://semcod/wellpulse/src/wellpulse/challenge.py",
+    "repo://semcod/wellpulse/src/wellpulse/provider.py",
+    "https://github.com/wellmanifest/live/blob/0c8a4ea19cd9ce423bf2ccf608047b9e20411ba4/operations/challenge.py",
+    "https://github.com/uritime/urtlog/blob/b19d32d3cae38252f669ddc6340b53df128f7952/src/urtlog/evaluation.py",
     "repo://semcod/wellpulse/tests/test_wellpulse.py",
     "repo://semcod/wellpulse/src/wellpulse/archives.py",
     "repo://semcod/wellpulse/src/wellpulse/stream.py",
@@ -165,6 +172,31 @@ Link both to the same revision when investigating. Re-run `assess`
 against the exact original bytes after a correction. A successful detector
 replay never clears the CI failure or authorizes a merge.
 
+The Validator can also publish a completed URTLog reconciliation.
+The detector checks the source, route, repository, status, event ID
+and exactly one matching `reconcile_outcome` output. That output must
+carry the full digest of the metadata and the blocked outcome URN.
+This allows detection of a blocked review even when no CI reason is
+available. Consistent digests do not prove the identity of the writer.
+
+### Separate operation state from cause
+
+The [URTLog evaluator](https://github.com/uritime/urtlog/blob/b19d32d3cae38252f669ddc6340b53df128f7952/src/urtlog/evaluation.py#L406-L453)
+writes an outer `failed` status for failed, blocked and canceled evaluations.
+For a matching operation evaluation log, the private card shows the first
+reported outcome separately. A blocked or canceled evaluation with no
+known cause becomes `operation_blocked`. A specific cause such as
+`version_drift` or `execution_timeout` remains visible alongside the outcome.
+When upstream evidence is missing, use `inconclusive` and keep the case
+out of the regression set, even if both models agree on the reported state.
+
+Stop older writers and preserve a private backup before opening a store
+with version 0.4. The additive table binds each new case to a fixed cue,
+the vocabulary and its first evidence digest. Legacy cases retain their
+original votes, links and generated cards. A missing binding on a new case
+blocks advice and verification. Grouped repeats never replace the first cue.
+Keep one compatible writer version per store.
+
 ### Review a case
 
 1. Open `cases/<case_id>.md`. Follow the ticket and runbook links. Resolve
@@ -212,18 +244,74 @@ Run `pending --count 1 --cycles 3 --interval 10` as a separate bounded worker, o
 `advise PLF-001 --tickets` for a specific case. The watch can keep
 ingesting during model calls. The worker uses one pass by default. Keep Planfile synchronization in the foreground sensor when both run together. The default timeout is 85 seconds per call.
 D1 uses `oqllm run exec` and the native decision endpoint for `d1:2b`.
-Qwen uses `oqllm chat` with `qwen3.5:4b`. Input consists exclusively of
-an installed description and three choices. This tests a proposed class
-against a short description. It cannot independently establish root cause.
-The models receive no event fields, paths, ticket IDs or evidence. The
-operator still discloses a generic problem type to the configured provider.
+Qwen uses `oqllm chat` with `qwen3.5:4b`. Preview the current input
+offline with `wellpulse --store "$store" show PLF-001 --advice-input`.
+A prompt contains a fixed description and three choices. It discloses a
+generic observation to the provider. Event text, ticket IDs, evidence,
+paths, reviewer input and the proposed verdict stay in the local store.
 
-An invalid, unavailable or timed-out response stays visible. Resume pending
-work to retry missing opinions. Accepted opinions are immutable. Summary
-scores compare votes only with confirmed or corrected labels. No model
-can close a ticket or change a rule. The CLI returns 0 for successful work,
+| Input mode | What the answer can tell you |
+| --- | --- |
+| `observed` | A fixed sentence represents a recorded task state or check. The same menu covers blocked work, a failed verification and a failed operation. The model does not see the detector's choice. |
+| `catalog` | The description comes from the proposed signal in Live. This measures agreement with that description and gives no independent evidence of the cause. |
+| `legacy` | The original case predates the cue table. Preview shows the current catalog fallback. Old prompt provenance is unknown. |
+
+Use `summary` to check `observation_basis` and `models_by_input` before
+comparing scores. Only confirmed and corrected cases with usable votes
+contribute to accuracy. `advice_coverage` separates unattempted cases,
+first recorded results, later recoveries and responses still missing.
+Repeated identical timeouts can share a revision. These counts describe
+cases, not billable requests. Resume pending work to retry missing
+opinions. Accepted opinions are immutable. A model cannot close a ticket
+or change a rule. The CLI returns 0 for successful work,
 1 for an unmet expectation, incomplete opinion or sync failure, and 2 for
 invalid inputs or operational errors.
+
+### Compare first attempts against a separate answer key
+
+Keep the installed case dependency and the scorer in separate environments.
+The [Live scorer](https://github.com/wellmanifest/live/blob/0c8a4ea19cd9ce423bf2ccf608047b9e20411ba4/docs/information/live.md)
+exports six synthetic questions without their expected answers. Wellpulse
+verifies the fingerprint of the complete set before each call. Each adviser
+receives only one observation and its choices. Use a new private directory
+per experiment. These commands create the scorer and preview the request
+count without contacting a model.
+
+```sh
+umask 077
+trial="$PWD/.subactor/recovery/live-challenge"
+mkdir -p "$trial"
+python3 -m venv "$trial/grader"
+grade="$trial/grader/bin/python"
+"$grade" -m pip install 'wellmanifest-live @ https://codeload.github.com/wellmanifest/live/zip/0c8a4ea19cd9ce423bf2ccf608047b9e20411ba4#sha256=f9cbc745b555c3befe1f85ec53060878bed12e0d30362075aeec2145756efcb2'
+"$grade" -I -m wellmanifest_live.operations.challenge --questions > "$trial/questions.json"
+wellpulse --store "$trial/store" challenge --questions "$trial/questions.json" --budget 12
+```
+
+Only `--execute` permits provider calls in this command. They may incur
+charges. The default budget is one call and the maximum is twelve per
+invocation. Run the first pass, save the export and grade it offline.
+
+```sh
+wellpulse --store "$trial/store" challenge --questions "$trial/questions.json" --execute --budget 12
+wellpulse --store "$trial/store" challenge --questions "$trial/questions.json" --export > "$trial/first.json"
+"$grade" -I -m wellmanifest_live.operations.challenge --grade "$trial/first.json"
+```
+
+If the first command returns 1, continue to export and inspect missing
+answers. Use `--retry` to preview a retry and add `--execute` only when
+intended. Each round permits one more attempt per missing answer, up to
+three attempts per model and question. A crash leaves a reserved attempt
+marked unavailable. The POSIX directory lock excludes concurrent challenge
+workers without stopping ingestion. The ledger keeps each accepted answer,
+including an incorrect one. Export again to a different file for comparison.
+
+A successful collection only reports receipt of a valid choice. The
+independent grader requires twelve correct final answers for exit 0.
+It returns 1 for an incomplete or wrong result and 2 for invalid input.
+Review `first_correct`, `first_missing`, `not_attempted` and `retries`
+alongside the final counts. Keep the attempt files private. No tickets,
+training labels or provider permissions result from this exercise.
 
 ### Replay a reviewed case through Willman
 
@@ -324,11 +412,24 @@ OpenRouter. Both earlier conflicts passed a separate review with matching
 repeat evidence. Transport failures remain separate incidents. This small
 control set establishes replay behavior for these examples only.
 
+On 2026-12-18 both advisers answered all six public Live questions
+correctly on their first attempt in an installed CLI trial. A previous run
+needed a Qwen retry. Answers are compared offline and the key is public.
+This small fixture measures these distinctions only. It cannot establish
+production accuracy or rule out prior exposure to the examples.
+
+Two more delegated rounds exercised `unproven` and `malformed`.
+All four isolated tickets matched the reviewed outcomes, saved one note
+each and skipped replays. The hosted gateway reported
+`deepseek-v4.1-flash-1017`. Its responses did not identify the upstream
+provider. The separate assessment of a case with insufficient evidence
+left it out of the verified regression set.
+
 ### Adoption policy
 
 ```dsl
 DOCUMENT WELLPULSE_ADOPTION
-VERSION 3
+VERSION 4
 MODE STRICT
 PURPOSE "Check detector adoption and declared verification"
 POLICY "semcod.welllint/standard/v1"
