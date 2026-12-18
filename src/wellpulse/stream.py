@@ -66,6 +66,7 @@ def read_jsonl(pulse, path, *, limit=500, follow=True):
             and _marker(stream, previous["offset"]) == previous["marker"]
         ):
             offset = previous["offset"]
+        resume = offset > 0
         stream.seek(offset)
         batch = []
         size = 0
@@ -76,7 +77,7 @@ def read_jsonl(pulse, path, *, limit=500, follow=True):
                 break
         end = stream.tell()
         cursor = {"file": inode, "offset": end, "marker": _marker(stream, end)}
-    return pulse.feed(batch, cursor=(key, previous, cursor))
+    return pulse._feed(batch, cursor=(key, previous, cursor), resume=resume)
 
 
 @contextmanager
@@ -114,6 +115,7 @@ def read_sqlite(pulse, path, *, limit=500, start_us=0):
                 offset, marker = previous["seq"], previous["marker"]
         batch = []
         size = 0
+        resume = offset > 0
         for seq, raw in db.execute(
             "SELECT seq,CAST(record_json AS BLOB) FROM events WHERE seq>? AND at_us>=? ORDER BY seq LIMIT ?",
             (offset, start_us, limit),
@@ -128,4 +130,4 @@ def read_sqlite(pulse, path, *, limit=500, start_us=0):
                 break
     ensure(inode == _identity(source.stat()), "rotated_during_read")
     cursor = {"file": inode, "seq": offset, "marker": marker}
-    return pulse.feed(batch, cursor=(key, previous, cursor))
+    return pulse._feed(batch, cursor=(key, previous, cursor), resume=resume)

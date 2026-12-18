@@ -11,7 +11,8 @@ from pathlib import Path
 
 from wellmanifest_live.operations.check import Catalog, canonical, decode, digest
 
-from .detector import Event, detect, invalid
+from .declarations import TutorialPlan
+from .detector import Event, _detect, detect, invalid
 from .observation import BASES, OUTCOMES, TEXT
 from .observation import checksum as observation_checksum
 
@@ -327,6 +328,10 @@ class Pulse:
 
     def feed(self, records, *, cursor=None, received_at_us=None):
         """Persist a bounded batch and its cursor atomically, before any external work."""
+        return self._feed(records, cursor=cursor, received_at_us=received_at_us)
+
+    def _feed(self, records, *, cursor, received_at_us=None, resume=None):
+        # Only the source readers can establish continuity across batches.
         stats = {
             "inputs": 0,
             "created": 0,
@@ -337,14 +342,24 @@ class Pulse:
             "conflicts": 0,
         }
         with self.transaction():
-            for record in records:
-                stats["inputs"] += 1
-                ensure(stats["inputs"] <= 10000, "batch_too_large")
-                for event in detect(record, received_at_us=received_at_us):
-                    self._add(event, stats)
+            tutorial = TutorialPlan()
             if cursor:
                 key, old, value = cursor
                 ensure(self.cursor(key) == old, "cursor_changed")
+                if resume:
+                    tutorial.restore(key, old)
+            for record in records:
+                stats["inputs"] += 1
+                ensure(stats["inputs"] <= 10000, "batch_too_large")
+                tutorial.advance()
+                conflicts = stats["conflicts"]
+                for event in _detect(record, received_at_us, tutorial):
+                    self._add(event, stats)
+                if stats["conflicts"] != conflicts:
+                    tutorial = TutorialPlan()
+            if cursor:
+                if resume is not None:
+                    tutorial.checkpoint(key, value)
                 self.db.execute(
                     "INSERT OR REPLACE INTO cursors VALUES(?,?)", (key, canonical(value))
                 )

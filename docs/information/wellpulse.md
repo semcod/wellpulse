@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "wellpulse",
   "kind": "information",
-  "version": 5,
+  "version": 6,
   "title": "Operating the sensor and reviewing diagnoses",
   "status": "draft",
   "owner": "semcod/wellpulse",
@@ -11,9 +11,14 @@
   "created": "2026-12-17",
   "updated": "2026-12-18",
   "review_after": "2027-03-18",
-  "source_revision": "9e108a3f7519236db5351d375eacdbbd5845aa20",
+  "source_revision": "24186c3299c4fa9910afa3e8b9f5e77fc67847d9",
   "affected_repositories": ["semcod/wellpulse"],
   "evidence": [
+    "repo://semcod/wellpulse/src/wellpulse/declarations.py",
+    "https://github.com/wellmanifest/live/blob/dda0be613a9dfa3b5322d8f752cbfcdcd703546d/tests/fixtures/uribus-sensors.v1.json",
+    "https://github.com/cotutorial/cotutorial/blob/159d57b6a532ca9a5ab5c4bdbca6afa607096bfe/src/cotutorial/uribus_runtime.py",
+    "https://github.com/uritime/uribus/blob/2ca4de13c3a6f82bcda0316a7935f45397aeaab5/src/uribus/record_builder.py",
+    "https://github.com/uritime/urtlog/blob/b19d32d3cae38252f669ddc6340b53df128f7952/src/urtlog/dsl.py",
     "repo://semcod/wellpulse/src/wellpulse/observation.py",
     "repo://semcod/wellpulse/src/wellpulse/store.py",
     "repo://semcod/wellpulse/src/wellpulse/bridge.py",
@@ -213,6 +218,43 @@ produce the same observation. Check separate evidence before attributing
 a cause. If a previous case recorded `event_invalid`, review the corrected
 label with evidence and use `assess` on the original input. Replaying the
 event preserves the original verdict and ticket links.
+
+### Distinguish a declared sensor from a reading
+
+Cotutorial can describe a sensor while planning a workflow. Its `unknown`
+status then means that the plan has no reading yet. When an active template,
+its ordered step and the declaration agree, Wellpulse records the events
+without creating a case. The step can be a planned intent or a defined
+template. Both the URI Bus record and the URTLog form with a stage suffix
+are supported.
+
+A declaration needs the matching cause, step, producer timing and a literal
+`declared: true` with no reading, inputs or outputs. A marker alone cannot
+suppress a review. Unlinked or out-of-order unknowns still produce
+`event_invalid`. Both `alert` and `critical` produce `operation_failed`
+even with a declaration marker. The [Live examples](https://github.com/wellmanifest/live/blob/dda0be613a9dfa3b5322d8f752cbfcdcd703546d/tests/fixtures/uribus-sensors.v1.json)
+show both paths.
+
+For streaming input, use one continuous JSONL, SQLite or retained archive
+source. Each cursor carries the most recent plan using only digests, counts
+and timestamps. A source change, a failed consistency check or conflicting
+event evidence discards context. Correlation is limited to 256 steps and
+2,048 records after the root, with sensor indices below 2,048. A new archive
+checkpoint starts its own history. Split, late or larger plans can therefore
+need manual review. These checks establish consistency only. An event ID
+does not authenticate its sender.
+
+`Pulse.feed` correlates records within one batch. Standalone `detect` has no
+prior plan. If a late record explains an existing alert, review the original
+ticket with the supporting evidence. Replaying a plan preserves that ticket
+and its history.
+
+To retest a reviewed false positive, keep its ticket and evidence digest
+from `regressions`. Check the digest of the evidence, then replay the
+original ordered group into a fresh private store without `--tickets`.
+Check that the declaration is quiet and that a real alarm still creates a
+case. The single-record `assess` command cannot verify a relationship with
+earlier records. A mismatch on the isolated declaration is expected.
 
 ### Review a case
 
@@ -446,7 +488,7 @@ left it out of the verified regression set.
 
 ```dsl
 DOCUMENT WELLPULSE_ADOPTION
-VERSION 5
+VERSION 6
 MODE STRICT
 PURPOSE "Check detector adoption and declared verification"
 POLICY "semcod.welllint/standard/v1"

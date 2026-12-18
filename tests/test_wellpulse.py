@@ -1868,3 +1868,274 @@ def test_deferred_planfile_cycle_does_not_override_other_states(status, expected
     row["status"] = status
     (result,) = detect(row)
     assert result.signal == expected and result.outcome is None
+
+
+def _tutorial(*, template=False):
+    """Synthetic producer records with metadata outside the URI Bus event ID."""
+    from datetime import UTC, datetime, timedelta
+
+    def row(kind, stage, status, raw, at, meta, output=None, cause=None):
+        timestamp = datetime(2024, 1, 1, tzinfo=UTC) + timedelta(microseconds=at)
+        iso = timestamp.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0").rstrip(".") + "Z"
+        stamp = 1_704_067_200_000_000 + at
+        wire = {
+            "kind": kind,
+            "uri": raw,
+            "at_us": stamp,
+            "run": None,
+            "cause": cause,
+            "status": status,
+        }
+        identifier = "evt-" + digest(wire)[:16]
+        anchor = None if kind == "intent" else kind
+        prefix = "PLAN" if kind == "intent" else kind.upper()
+        when = f"at={iso}" + (f", anchor={anchor}" if anchor else "")
+        return {
+            "schema": URT,
+            "source": "cotutorial",
+            "actor": "cotutorial",
+            "owner_principal": "cotutorial",
+            "kind": kind,
+            "stage": stage,
+            "status": status,
+            "event_id": identifier,
+            "call_path": "/" + identifier,
+            "log_type": "lifecycle" if kind == "intent" else kind,
+            "log_urn": None,
+            "uri": {"raw": raw},
+            "urt": {"at_us": stamp, "at": iso, "anchor": anchor},
+            "inputs": [],
+            "outputs": [{"urn": output, "planned": True}] if output else [],
+            "parent_run_id": None,
+            "run_id": None,
+            "metadata": meta,
+            "causation_id": cause,
+            "dsl": (
+                f"{prefix} URT({when}) URI({raw}) URN_IN(none) "
+                f"URN_OUT({output or 'none'}) STATUS({status})"
+            ),
+        }
+
+    root = row(
+        "template",
+        "defined",
+        "active",
+        "proc://cotutorial/scenario/private-demo",
+        0,
+        {"tutorial_id": "private-demo", "plan_hash": "c" * 64, "step_count": 1},
+        "urn:cotutorial:scenario:private-demo",
+    )
+    parent = root["event_id"]
+    mode = ("template", "defined", "defined") if template else ("intent", "commissioned", "planned")
+    step = row(
+        *mode,
+        "proc://cotutorial/step/private-demo/ready",
+        1,
+        {"step_id": "ready", "order": 1, "actor": "machine", "kind": "read", "actions": []},
+        "urn:cotutorial:step:private-demo:ready",
+        parent,
+    )
+    sensor = row(
+        "sensor",
+        "observed",
+        "unknown",
+        "sensor://sample/result",
+        100,
+        {"step_id": "ready", "declared": True},
+        cause=parent,
+    )
+    return root, step, sensor
+
+
+@pytest.mark.parametrize("template", [True, False])
+def test_linked_tutorial_declaration_is_quiet_only_in_context(pulse, template):
+    records = _tutorial(template=template)
+    assert detect(records[-1])[0].signal == "event_invalid"
+    assert pulse.feed(records)["quiet"] == 3
+    assert pulse.feed(records)["replayed"] == 3
+    assert pulse.summary()["cases"] == 0
+
+
+@pytest.mark.parametrize("format", ["jsonl", "sqlite", "archive"])
+def test_tutorial_cursor_survives_batch_boundaries_and_restart(tmp_path, format):
+    from wellpulse.archives import recover_archives
+
+    records = _tutorial(template=True)
+    source = tmp_path / "input"
+    if format == "archive":
+        source, _ = archive_source(tmp_path, records=records)
+    elif format == "sqlite":
+        with sqlite3.connect(source) as db:
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, at_us, record_json)")
+            for r in records:
+                db.execute(
+                    "INSERT INTO events(at_us,record_json) VALUES(?,?)",
+                    (r["urt"]["at_us"], json.dumps(r)),
+                )
+        db.close()
+    else:
+        source.write_text(
+            "".join(json.dumps({"record_json": json.dumps(r)}) + "\n" for r in records)
+        )
+    for index in range(3):
+        with Pulse(tmp_path / "store") as p:
+            if format == "archive":
+                stats = next(recover_archives(p, source, start_us=1, limit=1))["feed"]
+            elif format == "sqlite":
+                stats = read_sqlite(p, source, limit=1)
+            else:
+                stats = read_jsonl(p, source, limit=1)
+            assert stats["quiet"] == 1
+            assert p.summary()["observations"] == index + 1
+            assert p.summary()["cases"] == 0
+            for key, value in p.db.execute("SELECT key,value FROM cursors"):
+                assert "private-demo" not in key
+                assert not any(b in value for b in (b"ready", b"private-demo", b"evt-", b"proc://"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "orphan",
+        "early",
+        "ambiguous",
+        "missing_step",
+        "marker",
+        "output",
+        "stage",
+        "spoof",
+        "dsl",
+        "value",
+        "producer",
+        "cause",
+        "inputs",
+        "order",
+        "unplanned",
+        "collision",
+        "foreign",
+        "bad_clock",
+    ],
+)
+def test_tutorial_near_misses_stay_reviewable(pulse, change):
+    root, step, sensor = _tutorial()
+    if change == "order":
+        step["metadata"]["order"] = True
+    if change == "unplanned":
+        step["outputs"][0]["planned"] = False
+    if change == "bad_clock":
+        root["urt"]["at_us"] += 1
+    edits = {
+        "marker": {"metadata": {"declared": 1, "step_id": "ready"}},
+        "value": {"metadata": {**sensor["metadata"], "value": False}},
+        "output": {"outputs": [{}]},
+        "inputs": {"inputs": [{}]},
+        "stage": {"stage": "completed"},
+        "spoof": {"event_id": "other"},
+        "dsl": {"dsl": ""},
+        "producer": {"actor": "other"},
+        "cause": {"causation_id": "missing"},
+        "foreign": {"source": "other"},
+    }
+    sensor.update(edits.get(change, {}))
+    before = {
+        "orphan": [step],
+        "early": [root],
+        "missing_step": [root],
+        "ambiguous": [root, step, step],
+        "collision": [root, step, dict(step, metadata={**step["metadata"], "order": 2})],
+    }.get(change, [root, step])
+    pulse.feed([*before, sensor] + ([step] if change == "early" else []))
+    row = pulse.db.execute("SELECT cid FROM events WHERE evidence=?", (digest(sensor),)).fetchone()
+    assert row and row[0] and pulse.record(row[0])["signal"] == "event_invalid"
+
+
+@pytest.mark.parametrize("level", ["alert", "critical"])
+def test_tutorial_marker_never_masks_an_alarm(pulse, level):
+    root, step, sensor = _tutorial()
+    stats = pulse.feed([root, step, dict(sensor, status=level)])
+    assert stats["created"] == 1
+    assert (
+        pulse.record(pulse.db.execute("SELECT cid FROM cases").fetchone()[0])["signal"]
+        == "operation_failed"
+    )
+
+
+@pytest.mark.parametrize("change", ["rotation", "replacement", "other_source"])
+def test_tutorial_context_is_local_to_one_continuous_source(pulse, tmp_path, change):
+    file = tmp_path / "in"
+    root, step, sensor = _tutorial()
+    file.write_text(json.dumps(root) + "\n" + json.dumps(step) + "\n")
+    assert read_jsonl(pulse, file)["quiet"] == 2
+    if change == "rotation":
+        file.rename(tmp_path / "out")
+    elif change == "other_source":
+        file = tmp_path / "another"
+    file.write_text(json.dumps(sensor) + "\n")
+    assert read_jsonl(pulse, file)["created"] == 1
+    assert pulse.verify()["cases"] == 1
+
+
+@pytest.mark.parametrize("bad", ["old_cursor", "other_key", "corrupt", "expired"])
+def test_tutorial_evidence_expiry_and_binding(bad):
+    from wellpulse.declarations import MAX_RECORDS, TutorialPlan
+
+    root, step, sensor = _tutorial()
+    state = TutorialPlan()
+    for row in (root, step):
+        state.observe(row, row["urt"]["at_us"])
+    position = {"offset": 42}
+    state.checkpoint("source", position)
+    if bad == "old_cursor":
+        position["offset"] += 1
+    elif bad == "corrupt":
+        position["tutorial"]["plan"]["start"] -= 1
+    restored = TutorialPlan()
+    restored.restore("elsewhere" if bad == "other_key" else "source", position)
+    if bad == "expired":
+        assert restored.observe(sensor, sensor["urt"]["at_us"])
+        for _ in range(MAX_RECORDS):
+            restored.advance()
+    assert not restored.observe(sensor, sensor["urt"]["at_us"])
+
+
+def test_tutorial_rollback_keeps_the_previous_cursor(pulse, tmp_path):
+    root, step, sensor = _tutorial()
+    path = tmp_path / "input"
+    path.write_text("".join(json.dumps(r) + "\n" for r in (root, step, sensor)))
+    assert read_jsonl(pulse, path, limit=1)["quiet"] == 1
+    before = pulse.db.execute("SELECT value FROM cursors").fetchone()[0]
+    pulse.db.execute(
+        "CREATE TRIGGER stop_cursor BEFORE INSERT ON cursors "
+        "BEGIN SELECT RAISE(ABORT,'test_rollback'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="test_rollback"):
+        read_jsonl(pulse, path, limit=1)
+    assert pulse.summary()["observations"] == 1
+    assert pulse.db.execute("SELECT value FROM cursors").fetchone()[0] == before
+    pulse.db.execute("DROP TRIGGER stop_cursor")
+    assert read_jsonl(pulse, path)["quiet"] == 2
+
+
+def test_tutorial_late_proof_never_rewrites_a_ticket(pulse, tmp_path):
+    records = _tutorial()
+    assert pulse.feed([records[-1]])["created"] == 1
+    assert pulse.sync(tickets=True)["linked"] == 1
+    original = pulse.record("PLF-001")
+    assert pulse.feed(records)["replayed"] == 1
+    assert original["signal"] == "event_invalid" and original == pulse.record("PLF-001")
+    assert pulse.verify(links=True)["tickets"] == 1
+
+    # A single record is still inconclusive. Exercise the reviewed context in
+    # a different store so the original event cannot be silently reclassified.
+    proof = json.dumps(records, sort_keys=True).encode()
+    review = decision(original, proof, "false_positive")
+    review["reviewer"] = "pilot"
+    pulse.review(review, proof)
+    assert pulse.sync(tickets=True)["notes"] == 1
+    assert pulse.verify(links=True)["verdicts"] == {"false_positive": 1}
+    (label,) = pulse.regression_cases()
+    assert label["expect"] is None and not pulse.assess(label["ticket"], records[-1])["matched"]
+    with Pulse(tmp_path / "replay") as replay:
+        assert replay.feed(records)["quiet"] == len(records)
+        assert replay.summary()["cases"] == 0
+    assert pulse.record("PLF-001")["signal"] == label["original"]
