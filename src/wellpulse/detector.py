@@ -124,6 +124,10 @@ def _signal(source, status, code, failure):
 
 def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> list[Event]:
     """Accept stream records, archive wrappers, URI Bus replies and continuous audits."""
+    return _detect(raw, received_at_us, None)
+
+
+def _detect(raw, received_at_us, tutorial):
     received = now_us() if received_at_us is None else received_at_us
     if type(received) is not int or not 1 <= received <= MAX_TIME:
         raise ValueError("invalid receipt time")
@@ -186,7 +190,15 @@ def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> lis
             status = "ok"
         if activity == "sensor" and status in {"alert", "critical"}:
             status = "failed"
-        if who == "wellpulse" or route.startswith("proc://wellpulse/"):
+        if (
+            tutorial is not None
+            and kind == URT
+            and who == "cotutorial"
+            and activity in ("sensor", "intent", "template")
+            and tutorial.observe(row, at)
+        ):
+            status = "ok"
+        if who == "wellpulse" or (route.startswith("proc://wellpulse/") and activity != "sensor"):
             return [Event(event_id, fingerprint, at, observer, "", None)]
         code = _string(
             meta.get("code")

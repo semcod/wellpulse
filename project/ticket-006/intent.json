@@ -1,0 +1,124 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-006",
+  "summary": "Separate linked tutorial sensor declarations from observed failures",
+  "workstream": "integration",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-006/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "docs/information/wellpulse.md",
+    "pyproject.toml",
+    "src/wellpulse/archives.py",
+    "src/wellpulse/declarations.py",
+    "src/wellpulse/detector.py",
+    "src/wellpulse/store.py",
+    "src/wellpulse/stream.py",
+    "tests/test_wellpulse.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "24186c3299c4fa9910afa3e8b9f5e77fc67847d9",
+    "targetBranch": "main",
+    "outcome": "Recognize a Cotutorial planning record only when the current URI Bus source provides a matching template, step and exact declaration. Keep actual alarms and ambiguous observations reviewable.",
+    "nonGoals": [
+      "No raw observations, deployment, release, shared Planfile writes, automatic ticket closure or suppression by status alone.",
+      "No implicit trust in producer identity, no changes to historical cases or model prompts and no new runtime packages."
+    ],
+    "complexity": "L",
+    "estimatedMinutes": 56,
+    "budgets": {
+      "maxAffectedComponents": 5,
+      "maxImplementationFiles": 9,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Correlate the ordered Cotutorial producer records using strictly bounded context. Checkpoint only derived digests and counters with a source cursor. Keep single-record detection conservative, preserve review history, and verify batch splits and restarts.",
+      "components": [
+        {
+          "name": "evidence",
+          "paths": [
+            "src/wellpulse/declarations.py",
+            "src/wellpulse/detector.py"
+          ]
+        },
+        {
+          "name": "stream",
+          "paths": [
+            "src/wellpulse/store.py",
+            "src/wellpulse/stream.py",
+            "src/wellpulse/archives.py"
+          ]
+        },
+        {
+          "name": "verification",
+          "paths": [
+            "tests/test_wellpulse.py"
+          ]
+        },
+        {
+          "name": "guide",
+          "paths": [
+            "docs/information/wellpulse.md"
+          ]
+        },
+        {
+          "name": "version",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert through independent review. Earlier readers ignore auxiliary cursor fields. No case revisions or ledger schema are rewritten."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Distinguish linked plan and template declarations from unknown observations. Keep both alarm severities even with a declaration marker and reject contradictory evidence."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Test boundaries between batches, independent sources, rollback, replay, rotation and restart. Keep source fields out of cursor state and preserve existing tickets."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q",
+          "./project/governance-check.sh",
+          "wellman check --json"
+        ],
+        "evidence": "Verify the public Live sensor vectors, check regression evidence in isolation and document the limits of the inference."
+      }
+    ]
+  }
+}

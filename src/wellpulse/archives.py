@@ -197,7 +197,7 @@ def _replay(pulse, source, inode, item, start, limit, slice_seconds):
             continue
         ensure(_identity(source.stat()) == inode, "archive_source_replaced")
         cursor = {"pin": item.pin, "offset": ordinal}
-        feed = pulse.feed(batch, cursor=(key, saved, cursor))
+        feed = pulse._feed(batch, cursor=(key, saved, cursor), resume=saved is not None)
         saved = cursor
         yield {"checkpoint": item.seq, "complete": complete, "feed": feed}
         began = monotonic()
