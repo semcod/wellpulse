@@ -12,6 +12,8 @@ from pathlib import Path
 from wellmanifest_live.operations.check import Catalog, canonical, decode, digest
 
 from .detector import Event, detect, invalid
+from .observation import BASES, OUTCOMES, TEXT
+from .observation import checksum as observation_checksum
 
 DDL = """
 CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -87,9 +89,37 @@ class Pulse:
                         "SELECT value FROM metadata WHERE name=?", (key,)
                     ).fetchone()
                     ensure(stored[0] == value, "ledger_or_catalog_version_mismatch")
+                self._prepare_observations()
         except Exception:
             self.db.close()
             raise
+
+    def _prepare_observations(self):
+        # Create both parts atomically. Legacy cases keep the original cards and votes.
+        marker = self.db.execute(
+            "SELECT value FROM metadata WHERE name='observation_start'"
+        ).fetchone()
+        table = self.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='case_observations'"
+        ).fetchone()
+        ensure(bool(marker) == bool(table), "partial_observation_ledger")
+        next_seq = self.db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM revisions").fetchone()[0]
+        if marker is None:
+            self.db.execute(
+                """CREATE TABLE case_observations (
+                   cid TEXT PRIMARY KEY REFERENCES cases(cid),
+                   basis TEXT NOT NULL, outcome TEXT, checksum TEXT NOT NULL)"""
+            )
+            self.db.execute("INSERT INTO metadata VALUES('observation_start',?)", (str(next_seq),))
+            self._observation_start = next_seq
+        else:
+            ensure(
+                type(marker[0]) is str
+                and re.fullmatch(r"[1-9][0-9]{0,18}", marker[0])
+                and int(marker[0]) <= next_seq,
+                "invalid_observation_boundary",
+            )
+            self._observation_start = int(marker[0])
 
     def close(self):
         self.db.close()
@@ -130,6 +160,13 @@ class Pulse:
 
     def record(self, reference):
         """Check the latest revision and read its link without trusting a draft file."""
+        return self._validated(reference)[0]
+
+    def observation(self, reference):
+        """Return the input type and the first evaluated outcome, without event text."""
+        return self._validated(reference)[1]
+
+    def _validated(self, reference):
         cid = self.resolve(reference)
         current = self._row(cid)
         latest = self.db.execute(
@@ -146,7 +183,24 @@ class Pulse:
             and current["ticket"] == (row["ticket"] or {}).get("id"),
             "ledger_mismatch",
         )
-        return row
+        first = self.db.execute(
+            """SELECT r.seq, o.basis, o.outcome, o.checksum
+               FROM revisions r LEFT JOIN case_observations o ON o.cid=r.cid
+               WHERE r.cid=? AND r.revision=1""",
+            (cid,),
+        ).fetchone()
+        ensure(first, "missing_observation_revision")
+        seq, basis, outcome, pin = first
+        if seq < self._observation_start:
+            ensure(basis is None, "unexpected_legacy_observation")
+            return row, {"basis": "legacy", "outcome": None}
+        ensure(
+            basis in BASES
+            and outcome in OUTCOMES
+            and pin == observation_checksum(cid, row["evidence_sha256"], basis, outcome),
+            "observation_mismatch",
+        )
+        return row, {"basis": basis, "outcome": outcome}
 
     def records(self, reference=None):
         if reference is None:
@@ -255,6 +309,15 @@ class Pulse:
                     (cid, item.signature, episode, item.at_us, canonical(row)),
                 )
                 self._save(row)
+                self.db.execute(
+                    "INSERT INTO case_observations VALUES(?,?,?,?)",
+                    (
+                        cid,
+                        item.basis,
+                        item.outcome,
+                        observation_checksum(cid, item.evidence, item.basis, item.outcome),
+                    ),
+                )
                 stats["created"] += 1
         else:
             stats["quiet"] += 1
@@ -305,20 +368,29 @@ class Pulse:
 
         return sync(self, tickets=tickets, limit=limit)
 
+    def advice_input(self, reference):
+        """Preview the current question. Legacy opinions retain their original meaning."""
+        from .provider import preview
+
+        row, observation = self._validated(reference)
+        return preview(row, observation, self.catalog)
+
     def advise(self, reference, *, timeout=85.0, models=("d1:2b", "qwen3.5:4b")):
         """Run optional model calls outside the transaction. Preserve accepted answers."""
-        from .provider import advise
+        from .provider import advise, selector_for
 
         cid = self.resolve(reference)
         for model in models:
-            row = self.record(cid)
+            row, observation = self._validated(cid)
             if row["review"] or any(
                 v["model"] == model and v["status"] == "accepted" for v in row["opinions"]
             ):
                 continue
-            opinion = advise(row["signal"], model, self.catalog, timeout=timeout)
+            selector = selector_for(row, observation)
+            opinion = advise(selector, model, self.catalog, timeout=timeout)
             with self.transaction():
-                row = self.record(cid)
+                row, current = self._validated(cid)
+                ensure(current == observation, "observation_changed")
                 votes = {v["model"]: v for v in row["opinions"]}
                 if not row["review"] and votes.get(model, {}).get("status") != "accepted":
                     votes[model] = opinion
@@ -395,31 +467,77 @@ class Pulse:
         return dict(target, actual=actual, matched=actual == target["expect"])
 
     def summary(self):
-        latest = [decode(s[0]) for s in self.db.execute("SELECT current FROM cases")]
+        """Read one consistent snapshot even while a separate worker records votes."""
+        if self.db.in_transaction:
+            return self._summary()
+        self.db.execute("BEGIN")
+        try:
+            return self._summary()
+        finally:
+            self.db.rollback()
+
+    def _summary(self):
+        from .provider import MODELS
+
+        entries = [self._validated(cid) for (cid,) in self.db.execute("SELECT cid FROM cases")]
         verdicts = {}
         signals = {}
         models = {}
-        for case in latest:
+        models_by_input = {}
+        coverage = {
+            model: {
+                "not_attempted": len(entries),
+                "first_accepted": 0,
+                "first_missing": 0,
+                "accepted": 0,
+                "missing": 0,
+                "recovered": 0,
+            }
+            for model in MODELS
+        }
+        bases = {}
+        for case, observation in entries:
+            basis = observation["basis"]
+            bases[basis] = bases.get(basis, 0) + 1
+            mode = "observed" if basis in TEXT else basis
             verdict = (case["review"] or {}).get("verdict", "unverified")
             verdicts[verdict] = verdicts.get(verdict, 0) + 1
             sig = case["signal"]
             signals[sig] = signals.get(sig, 0) + 1
+            if not case["opinions"]:
+                continue
+            first = {}
+            for revision in self.records(case["case_id"]):
+                for previous in revision["opinions"]:
+                    first.setdefault(previous["model"], previous["status"])
             for vote in case["opinions"]:
-                scores = models.setdefault(
-                    vote["model"], {"accepted": 0, "missing": 0, "scored": 0, "matched": 0}
+                model = vote["model"]
+                counts = coverage[model]
+                counts["not_attempted"] -= 1
+                counts["first_accepted" if first[model] == "accepted" else "first_missing"] += 1
+                counts["accepted" if vote["status"] == "accepted" else "missing"] += 1
+                counts["recovered"] += int(
+                    first[model] != "accepted" and vote["status"] == "accepted"
                 )
-                if vote["status"] != "accepted":
-                    scores["missing"] += 1
-                else:
-                    scores["accepted"] += 1
-                    if verdict in ("confirmed", "corrected"):
-                        scores["scored"] += 1
-                        scores["matched"] += int(
-                            vote["suggestion"] == (case["review"]["corrected_signal"] or sig)
-                        )
+                for group in (models, models_by_input.setdefault(mode, {})):
+                    scores = group.setdefault(
+                        vote["model"], {"accepted": 0, "missing": 0, "scored": 0, "matched": 0}
+                    )
+                    if vote["status"] != "accepted":
+                        scores["missing"] += 1
+                    else:
+                        scores["accepted"] += 1
+                        if verdict in ("confirmed", "corrected"):
+                            scores["scored"] += 1
+                            scores["matched"] += int(
+                                vote["suggestion"] == (case["review"]["corrected_signal"] or sig)
+                            )
         return {
-            "cases": len(latest),
-            "tickets": sum(bool(r["ticket"]) for r in latest),
+            "cases": len(entries),
+            "tickets": sum(bool(r["ticket"]) for r, _ in entries),
+            "observation_basis": bases,
+            "advice_coverage": coverage,
+            "models_by_input": models_by_input,
             "observations": self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0],
             "pending_notes": self.db.execute("SELECT COUNT(*) FROM notes").fetchone()[0],
             "pending_cards": self.db.execute("SELECT COUNT(*) FROM cases WHERE dirty=1").fetchone()[

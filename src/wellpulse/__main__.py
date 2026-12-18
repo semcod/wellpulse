@@ -34,8 +34,9 @@ def parser():
         "assess",
         "pending",
         "pilot",
+        "challenge",
     ):
-        cmd = commands.add_parser(name)
+        cmd = commands.add_parser(name, allow_abbrev=name not in {"pilot", "challenge"})
         if name in {"watch", "ingest", "sync", "advise", "review", "pending"}:
             cmd.add_argument(
                 "--tickets", action="store_true", help="sync the store's local Planfile"
@@ -59,6 +60,20 @@ def parser():
                 "--cycles", type=int, default=0, help="0 runs in foreground until interrupted"
             )
             cmd.add_argument("--interval", type=float, default=2)
+        if name == "challenge":
+            cmd.add_argument(
+                "--questions", required=True, type=Path, help="pinned Live question export"
+            )
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument("--execute", action="store_true", help="allow bounded OQLLM requests")
+            mode.add_argument(
+                "--export", action="store_true", help="export private attempts for Live"
+            )
+            cmd.add_argument("--retry", action="store_true", help="select missing responses only")
+            cmd.add_argument(
+                "--budget", type=int, default=1, help="request limit for this run, 1 to 12"
+            )
+            cmd.add_argument("--timeout", type=float, default=85)
         if name == "pilot":
             from ._pilot_gateway import EXAMPLES, PLANS
 
@@ -86,6 +101,10 @@ def parser():
             cmd.add_argument("input", type=Path)
         if name == "review":
             cmd.add_argument("--evidence", required=True, type=Path)
+        if name == "show":
+            cmd.add_argument(
+                "--advice-input", action="store_true", help="preview the fixed model inputs"
+            )
         if name == "sync":
             cmd.add_argument("--rebuild", metavar="REFERENCE")
         if name == "verify":
@@ -178,6 +197,20 @@ def _dispatch(pulse, args):
         ensure(1 <= args.limit <= 10000, "invalid_sync_limit")
     if command in {"watch", "ingest"}:
         return _observe(pulse, args)
+    if command == "challenge":
+        from .challenge import MAX_BYTES, run
+
+        result = run(
+            pulse,
+            read(args.questions, MAX_BYTES),
+            execute=args.execute,
+            export=args.export,
+            retry=args.retry,
+            budget=args.budget,
+            timeout=args.timeout,
+        )
+        _emit(result)
+        return int(bool(result.get("missing_this_run")))
     if command == "pilot":
         from .pilot import pilot
 
@@ -196,7 +229,11 @@ def _dispatch(pulse, args):
     if command == "summary":
         result = pulse.summary()
     elif command == "show":
-        result = pulse.record(args.reference)
+        result = (
+            pulse.advice_input(args.reference)
+            if args.advice_input
+            else pulse.record(args.reference)
+        )
     elif command == "verify":
         result = pulse.verify(links=args.links)
     elif command == "regressions":

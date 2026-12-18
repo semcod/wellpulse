@@ -1,0 +1,88 @@
+"""Closed observations for the adviser. Never interpolate caller text into a prompt."""
+
+from wellmanifest_live.operations.check import digest
+
+# These tokens identify factual cues in the first event, before asking for a label.
+# The same menu is used for every cue, including a failure and its downstream block.
+OPTIONS = ("operation_blocked", "verification_failed", "operation_failed")
+TEXT = {
+    "review_wait": "A review is waiting for required checks. They have not cleared the review to proceed.",
+    "check_failed": "A verification service reported an unsuccessful check.",
+    "task_wait": "An operation could not proceed. Its recorded outcome says it was blocked.",
+    "task_canceled": "The requested operation was canceled.",
+    "task_failed": "A worker reported that the requested operation failed.",
+}
+OUTCOMES = (None, "failed", "blocked", "canceled")
+BASES = ("catalog", *TEXT)
+
+
+def checksum(cid, evidence, basis, outcome):
+    """Bind the cue to the first evidence and the exact fixed vocabulary in use."""
+    return digest(
+        ["wellpulse/observation/v1", cid, evidence, basis, outcome, TEXT.get(basis), OPTIONS]
+    )
+
+
+def evaluation_outcome(who, activity, route, status, metadata):
+    """URTLog maps failed, blocked and canceled operation evaluations to failed."""
+    if (
+        who == "operation-evaluator"
+        and activity == "log"
+        and route == "proc://uritime/urtlog/evaluate-operation"
+        and status == "failed"
+        and metadata.get("schema") == "uritime.urtlog.operation-evaluation/v1"
+        and metadata.get("outcome") in OUTCOMES
+    ):
+        return metadata.get("outcome")
+    return None
+
+
+def reconciliation_blocked(record, route, metadata, at):
+    """Match the Validator's completed URTLog report, including its bound output.
+
+    The digest checks consistency. It cannot authenticate the writer.
+    """
+    if not (
+        record.get("kind") == "log"
+        and record.get("status") == "failed"
+        and record.get("stage") == "completed"
+        and route == "proc://subactor/validator-agent/local-reconcile-blocked"
+        and metadata.get("reconcile_status") == "blocked"
+        and isinstance(record.get("repository"), str)
+        and record["repository"]
+        and record["repository"] == metadata.get("repository")
+        and isinstance(record.get("outputs"), list)
+    ):
+        return False
+    results = [
+        item
+        for item in record["outputs"]
+        if isinstance(item, dict) and item.get("role") == "reconcile_outcome"
+    ]
+    pin = digest(metadata)
+    return (
+        len(results) == 1
+        and record.get("event_id") == f"val-rec-{pin[:12]}-{at}"
+        and results[0].get("urn") == "urn:uritime:validator:reconcile:blocked"
+        and results[0].get("digest") == "ni:///sha-256;" + pin
+    )
+
+
+def select(who, activity, status, failure, outcome, waiting, signal):
+    """Only attempt a three-way classification when the observation supports one."""
+    if signal not in OPTIONS or failure not in ("", "none", "unknown"):
+        return "catalog"
+    if waiting:
+        return "review_wait"
+    if status in ("canceled", "cancelled") or outcome == "canceled":
+        return "task_canceled"
+    if status == "blocked" or outcome == "blocked":
+        return "task_wait"
+    if status in ("failed", "error"):
+        if who == "validator-agent":
+            return "catalog"
+        if who == "onedev-agent":
+            return "check_failed"
+        if activity == "log" and (who != "operation-evaluator" or outcome == "failed"):
+            return "task_failed"
+    return "catalog"

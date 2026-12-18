@@ -1136,3 +1136,636 @@ def test_bad_archive_allows_good_checkpoint_and_later_repair(pulse, tmp_path):
     (retry,) = recover_archives(pulse, db, start_us=1)
     assert retry["feed"]["replayed"] == 3 and retry["checkpoint"] == 4
     assert pulse.summary()["observations"] == 3
+
+
+def _evaluation(outcome="blocked", failure="unknown", code="", i=1):
+    record = event(i, source="operation-evaluator", code=code)
+    record["schema"] = URT
+    record["uri"]["raw"] = "proc://uritime/urtlog/evaluate-operation"
+    record["metadata"].update(
+        schema="uritime.urtlog.operation-evaluation/v1", outcome=outcome, failure_class=failure
+    )
+    return record
+
+
+@pytest.mark.parametrize(
+    "outcome,failure,code,signal,basis",
+    [
+        ("blocked", "unknown", "", "operation_blocked", "task_wait"),
+        ("blocked", "none", "", "operation_blocked", "task_wait"),
+        ("blocked", "", "", "operation_blocked", "task_wait"),
+        ("canceled", "unknown", "", "operation_blocked", "task_canceled"),
+        ("failed", "unknown", "", "operation_failed", "task_failed"),
+        ("blocked", "env_drift", "", "version_drift", "catalog"),
+        ("blocked", "state_corruption", "", "state_corruption", "catalog"),
+        ("blocked", "auth_or_quota", "", "permission_denied", "catalog"),
+        ("blocked", "unknown", "DEADLINE_EXCEEDED", "execution_timeout", "catalog"),
+        ("blocked", "unknown", "DSL-DIGEST", "artifact_digest", "catalog"),
+        ("blocked", "code_defect", "", "operation_failed", "catalog"),
+    ],
+)
+def test_evaluator_outcome_is_not_a_generic_transport_error(outcome, failure, code, signal, basis):
+    row = _evaluation(outcome, failure, code)
+    result = detect(row)[0]
+    assert (result.signal, result.outcome, result.basis) == (signal, outcome, basis)
+    assert "never-copy" not in repr(result)
+
+
+@pytest.mark.parametrize("bad", ["source", "kind", "schema", "route", "invalid", "unknown", "ok"])
+def test_outcome_override_requires_the_evaluation_contract(bad):
+    row = _evaluation()
+    if bad == "source":
+        row["source"] = "example"
+    elif bad == "kind":
+        row["kind"] = "sensor"
+    elif bad == "schema":
+        row["metadata"]["schema"] = "other"
+    elif bad == "route":
+        row["uri"]["raw"] += "-other"
+    elif bad == "invalid":
+        row["metadata"]["outcome"] = ["blocked"]
+    elif bad == "unknown":
+        row["metadata"]["outcome"] = "unrecognized"
+    else:
+        row["status"] = "succeeded"
+        row["metadata"]["outcome"] = "succeeded"
+    result = detect(row)[0]
+    assert result.signal == (None if bad == "ok" else "operation_failed")
+    assert result.outcome != "blocked"
+
+
+def _waiting_review(i=1):
+    row = event(i, source="validator-agent")
+    row["metadata"].update(reason="ci_blocked", reconcile_status="blocked")
+    return row
+
+
+def test_observation_selectors_are_based_on_event_markers():
+    assert detect(_waiting_review())[0].basis == "review_wait"
+    assert detect(event(source="onedev-agent"))[0].basis == "check_failed"
+    assert detect(event(status="blocked"))[0].basis == "task_wait"
+    assert detect(event(status="canceled"))[0].basis == "task_canceled"
+    assert detect(event())[0].basis == "task_failed"
+    assert detect(event(code="DSL-DIGEST"))[0].basis == "catalog"
+    assert detect(event(status="unknown"))[0].basis == "catalog"
+    assert detect(event(status="critical", kind="sensor"))[0].basis == "catalog"
+
+
+def test_card_separates_declared_outcome_from_specific_cause(pulse):
+    pulse.feed([_evaluation(failure="env_drift")])
+    assert pulse.sync(tickets=True)["linked"] == 1
+    entry = pulse.record("PLF-001")
+    cid = entry["case_id"]
+    assert entry["signal"] == "version_drift"
+    card = (pulse.root / "cases" / f"{cid}.md").read_text()
+    assert "Reported outcome `blocked`" in card and "version_drift" in card
+    assert "catalog" in card and "never-copy" not in card
+    assert pulse.observation("PLF-001") == {"basis": "catalog", "outcome": "blocked"}
+    assert pulse.verify(links=True)["tickets"] == 1
+    assert pulse.summary()["observation_basis"] == {"catalog": 1}
+
+
+def test_grouping_keeps_the_first_observation_and_its_evidence(pulse):
+    one = _evaluation(failure="env_drift")
+    two = _evaluation(outcome="failed", failure="env_drift", i=2)
+    assert pulse.feed([one, two])["grouped"] == 1
+    assert not pulse.sync(tickets=True)["failures"]
+    assert pulse.observation("PLF-001")["outcome"] == "blocked"
+    assert pulse.record("PLF-001")["evidence_sha256"] == digest(one)
+    assert pulse.verify(links=True)["cases"] == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE case_observations SET basis='review_wait'",
+        "UPDATE case_observations SET outcome='blocked'",
+        "UPDATE case_observations SET basis='untrusted-text'",
+        "DELETE FROM case_observations",
+    ],
+)
+def test_basis_drift_prevents_advice_and_verification(pulse, monkeypatch, change):
+    entry = open_case(pulse)
+    pulse.db.execute(change)
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: pytest.fail("unverified request"))
+    with pytest.raises(PulseError, match="observation"):
+        pulse.advise(entry["card"])
+    with pytest.raises(PulseError, match="observation"):
+        pulse.verify()
+    with pytest.raises(PulseError, match="observation"):
+        pulse.summary()
+
+
+def test_old_cases_remain_legacy_after_additive_migration(tmp_path, monkeypatch):
+    root = tmp_path / "ledger"
+    with Pulse(root) as before:
+        row = open_case(before)
+        original = before.records()
+        cid = row["case_id"]
+        # Reconstruct a pre-observation ledger and its original card.
+        before.db.execute("DROP TABLE case_observations")
+        before.db.execute("DELETE FROM metadata WHERE name='observation_start'")
+        monkeypatch.setattr(before, "observation", lambda *_: {"basis": "legacy", "outcome": None})
+        old_card = bridge._card(before, row, 1)
+        path = root / "cases" / f"{cid}.md"
+        path.write_bytes(old_card)
+    with Pulse(root) as after:
+        assert after.records() == original
+        assert after.observation(cid) == {"basis": "legacy", "outcome": None}
+        assert after.verify(links=True)["cases"] == 1
+        assert after.feed([event(), _evaluation(i=2)])["replayed"] == 1
+        assert not after.sync(tickets=True)["failures"]
+        assert after.verify(links=True)["cases"] == 2
+        assert after.summary()["observation_basis"] == {"legacy": 1, "task_wait": 1}
+        assert path.read_bytes() == old_card
+        assert after.records(cid) == original
+
+
+@pytest.mark.parametrize(
+    "query", ["DROP TABLE case_observations", "DELETE FROM metadata WHERE name='observation_start'"]
+)
+def test_partial_observation_ledger_cannot_reset_migration_boundary(tmp_path, query):
+    root = tmp_path / "ledger"
+    with Pulse(root) as p:
+        p.feed([event()])
+        p.db.execute(query)
+    with pytest.raises(PulseError, match="observation"):
+        Pulse(root)
+
+
+def test_runtime_observations_use_the_same_unhinted_menu(pulse, monkeypatch):
+    calls = []
+
+    def invoke(args, timeout):
+        calls.append(args)
+        return ("ok", b"operation_blocked") if "exec" in args else ("ok", b"A")
+
+    monkeypatch.setattr(provider.shutil, "which", lambda _: "oqllm")
+    monkeypatch.setattr(provider, "_execute", invoke)
+    for i, record in enumerate([_waiting_review(), event(2, source="onedev-agent"), event(3)], 1):
+        pulse.feed([record])
+        assert pulse.sync(tickets=True)["linked"] == 1
+        reference = f"PLF-{i:03}"
+        row = pulse.record(reference)
+        result = pulse.advise(reference)
+        assert [v["suggestion"] for v in result["opinions"]] == ["operation_blocked"] * 2
+        assert "exec" in calls[-2] and "chat" in calls[-1]
+        assert row["signal"] not in calls[-2] and row["case_id"] not in str(calls)
+        assert row["evidence_sha256"] not in str(calls)
+        prompt = calls[-1][-1]
+        assert pulse.catalog.rules[row["signal"]]["summary"] not in prompt
+        assert "A=operation_blocked B=verification_failed C=operation_failed" in prompt
+        assert "never-copy" not in str(calls) and "do=private" not in str(calls)
+        assert reference not in str(calls)
+    assert len({args[-1] for args in calls if "chat" in args}) == 3
+    assert not pulse.sync(tickets=True)["failures"]
+    assert pulse.verify(links=True)["cases"] == 3
+
+
+def test_catalog_fallback_is_distinct_from_observed_advice(pulse, monkeypatch):
+    monkeypatch.setattr(provider.shutil, "which", lambda _: "oqllm")
+    calls = []
+
+    def invoke(args, timeout):
+        calls.append(args)
+        return "ok", b"A"
+
+    monkeypatch.setattr(provider, "_execute", invoke)
+    pulse.feed([event(code="DSL-DIGEST")])
+    assert pulse.sync(tickets=True)["linked"] == 1
+    row = pulse.advise("PLF-001", models=(provider.QWEN,))
+    assert pulse.catalog.rules[row["signal"]]["summary"] in calls[0][-1]
+    assert pulse.summary()["observation_basis"] == {"catalog": 1}
+    assert pulse.summary()["models_by_input"]["catalog"][provider.QWEN]["accepted"] == 1
+
+
+@pytest.fixture
+def blinded(tmp_path, monkeypatch):
+    from wellpulse import challenge
+
+    data = {
+        "schema": "wellmanifest.live/questions/v1",
+        "cases": [
+            {
+                "id": f"scene-{n:02}",
+                "observation": f"The unit test observed synthetic task {n}.",
+                "options": ["operation_failed", "operation_blocked", "verification_failed"],
+            }
+            for n in range(1, 7)
+        ],
+    }
+    # The integration check uses the real pinned Live export. Keep the answer key out of this repo.
+    monkeypatch.setattr(challenge, "QUESTIONS_SHA256", digest(data))
+    path = tmp_path / "questions.json"
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(provider.shutil, "which", lambda _: "oqllm")
+    return ["--store", str(tmp_path / "trial"), "challenge", "--questions", str(path)]
+
+
+def _result(capsys):
+    streams = capsys.readouterr()
+    assert not streams.err
+    return json.loads(streams.out)
+
+
+def test_challenge_preview_budget_no_replay_and_retry(blinded, monkeypatch, capsys):
+    requests = []
+
+    def invoke(args, timeout, *, job=None):
+        requests.append(args)
+        if "exec" in args:
+            assert isinstance(job, bytes) and "expected" not in job.decode()
+            assert args[-2].startswith("scene-") and "synthetic task" not in str(args)
+            return "ok", b"verification_failed"
+        assert job is None
+        assert "synthetic task" in args[-1] and "expected" not in args[-1]
+        assert "scene-" not in args[-1] and "trial" not in args[-1]
+        if len(requests) == 2:
+            return "timeout", b""
+        return "ok", b"B"
+
+    monkeypatch.setattr(provider, "_execute", invoke)
+    assert main(blinded) == 0
+    assert _result(capsys)["eligible"] == 12 and not requests
+    assert main(blinded + ["--execute", "--budget", "2"]) == 1
+    assert _result(capsys)["executed"] == len(requests) == 2
+    assert main(blinded + ["--execute", "--budget", "12"]) == 0
+    assert _result(capsys)["executed"] == 10 and len(requests) == 12
+    assert main(blinded + ["--execute", "--budget", "12"]) == 0
+    assert _result(capsys)["executed"] == 0
+    assert main(blinded + ["--export"]) == 0
+    before = _result(capsys)
+    assert before["schema"] == "wellmanifest.live/attempts/v1"
+    assert len(before["attempts"]) == 12 and before["attempts"][1]["status"] == "timeout"
+    assert main(blinded + ["--execute", "--retry"]) == 0
+    assert _result(capsys)["executed"] == 1
+    assert main(blinded + ["--execute", "--retry"]) == 0
+    assert _result(capsys)["executed"] == 0 and len(requests) == 13
+    assert main(blinded + ["--export"]) == 0
+    after = _result(capsys)
+    assert before["attempts"] == after["attempts"][:-1]
+    assert after["attempts"][-1] == {
+        "id": "scene-01",
+        "model": provider.QWEN,
+        "attempt": 2,
+        "status": "accepted",
+        "suggestion": "operation_blocked",
+    }
+    with Pulse(blinded[1]) as pulse:
+        assert pulse.summary()["observations"] == 0
+        assert pulse.summary()["cases"] == pulse.summary()["tickets"] == 0
+        assert not (pulse.root / ".planfile").exists()
+
+
+@pytest.mark.parametrize(
+    "change", ["text", "options", "extra", "float", "duplicate", "oversize", "link", "key", "id"]
+)
+def test_challenge_rejects_modified_exports_before_execution(blinded, monkeypatch, capsys, change):
+    from pathlib import Path
+
+    path = Path(blinded[-1])
+    data = json.loads(path.read_bytes())
+    row = data["cases"][0]
+    if change == "text":
+        row["observation"] = "private-token-here"
+    elif change == "options":
+        row["options"].reverse()
+    elif change == "extra":
+        data["origin"] = "synthetic"
+    elif change == "key":
+        row["expected"] = "operation_failed"
+    elif change == "id":
+        row["id"] = "../scene"
+    if change == "link":
+        target = path.rename(path.with_suffix(".source"))
+        path.symlink_to(target)
+    elif change == "oversize":
+        path.write_text(json.dumps(data) + " " * 4097)
+    elif change == "duplicate":
+        path.write_text('{"schema":"unused",' + json.dumps(data)[1:])
+    elif change == "float":
+        path.write_text('{"x":1.0,' + json.dumps(data)[1:])
+    else:
+        path.write_text(json.dumps(data))
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: pytest.fail("unverified export"))
+    assert main(blinded + ["--execute"]) == 2
+    error = _result(capsys)
+    assert error["authority"] == "none"
+    assert "private-token-here" not in str(error) and str(path) not in str(error)
+
+
+@pytest.mark.parametrize(
+    "flags", [["--budget", "0"], ["--budget", "13"], ["--timeout", "nan"], ["--timeout", "181"]]
+)
+def test_challenge_refuses_unbounded_invocation(blinded, monkeypatch, capsys, flags):
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: pytest.fail("invalid options"))
+    assert main(blinded + ["--execute", *flags]) == 2
+    assert _result(capsys)["authority"] == "none"
+
+
+def test_challenge_interruption_is_visible_and_retry_limit_is_enforced(
+    blinded, monkeypatch, capsys
+):
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(provider, "_execute", interrupted)
+    assert main(blinded + ["--execute"]) == 130
+    assert main(blinded + ["--export"]) == 0
+    exported = _result(capsys)
+    assert len(exported["attempts"]) == 1
+    assert exported["attempts"][0]["status"] == "unavailable"
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: ("ok", b"other"))
+    for _ in range(2):
+        assert main(blinded + ["--execute", "--retry"]) == 1
+        assert _result(capsys)["executed"] == 1
+    assert main(blinded + ["--execute", "--retry"]) == 0
+    assert _result(capsys)["executed"] == 0
+    assert main(blinded + ["--export"]) == 0
+    final = _result(capsys)["attempts"]
+    assert [r["status"] for r in final] == ["unavailable", "invalid", "invalid"]
+    assert [r["attempt"] for r in final] == [1, 2, 3]
+
+
+def test_challenge_detects_local_ledger_drift(blinded, monkeypatch, capsys):
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: ("ok", b"verification_failed"))
+    assert main(blinded + ["--execute"]) == 0
+    assert _result(capsys)["executed"] == 1
+    with Pulse(blinded[1]) as pulse:
+        pulse.db.execute("UPDATE cursors SET value='{}' WHERE key LIKE 'challenge:%'")
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: pytest.fail("ledger changed"))
+    assert main(blinded + ["--execute"]) == 2
+    assert _result(capsys)["error"] == "challenge_ledger_mismatch"
+
+
+def test_challenge_requires_complete_execute_option(blinded, monkeypatch, capsys):
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: pytest.fail("unexpected request"))
+    with pytest.raises(SystemExit) as exc:
+        main(blinded + ["--exec"])
+    assert exc.value.code == 2
+    assert "--exec" in capsys.readouterr().err
+
+
+def test_challenge_excludes_concurrent_workers_without_stopping_ingestion(
+    blinded, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    from wellpulse import challenge
+
+    def request(*args, **kwargs):
+        with Pulse(blinded[1]) as other:
+            with pytest.raises(PulseError, match="challenge_busy"):
+                challenge.run(other, Path(blinded[-1]).read_bytes(), execute=True, retry=True)
+            assert other.feed([event()])["created"] == 1
+        return "ok", b"operation_failed"
+
+    monkeypatch.setattr(provider, "_execute", request)
+    assert main(blinded + ["--execute"]) == 0
+    assert _result(capsys)["executed"] == 1
+    with Pulse(blinded[1]) as pulse:
+        assert pulse.verify()["cases"] == 1
+
+
+def test_runtime_decision_sends_only_one_closed_observation(monkeypatch, capsys):
+    from wellpulse.observation import OPTIONS, TEXT
+
+    captures = []
+
+    class Decision:
+        def open(self, request, timeout):
+            captures.append(json.loads(request.data))
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, limit):
+            return json.dumps(
+                {
+                    "model": provider.D1,
+                    "decision_source": "native_d1",
+                    "answers": {"diagnosis": "operation_blocked"},
+                }
+            ).encode()
+
+    monkeypatch.setenv("OQLLM_API", provider.API)
+    monkeypatch.setenv("OQLLM_MODEL", provider.D1)
+    monkeypatch.setenv("OQLLM_API_KEY", "synthetic")
+    monkeypatch.setattr(provider.urllib.request, "build_opener", lambda *_: Decision())
+    assert provider._decision("obs-review_wait", 7) == 0
+    assert capsys.readouterr().out.strip() == "operation_blocked"
+    assert len(captures) == 1
+    body = captures[0]
+    assert body["state"] == {"request": TEXT["review_wait"]}
+    assert body["questions"] == [
+        {"id": "diagnosis", "type": "choice", "question": provider.TASK, "options": list(OPTIONS)}
+    ]
+    assert "review_wait" not in json.dumps(body)
+    with pytest.raises(PulseError):
+        provider._decision("obs-not-allowed", 7)
+    assert len(captures) == 1
+
+
+def test_native_decision_validates_the_questions_in_the_child(blinded, monkeypatch):
+    from io import BytesIO
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(provider.urllib.request, "build_opener", lambda *_: pytest.fail("bad job"))
+    raw = Path(blinded[-1]).read_bytes().replace(b"unit test", b"private text")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(raw)))
+    with pytest.raises(PulseError, match="unverified_questions"):
+        provider._decision("scene-01", 8)
+
+
+def test_wrong_suggestion_is_kept_until_review(blinded, monkeypatch, capsys):
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: ("ok", b"operation_failed"))
+    assert main(blinded + ["--execute"]) == 0
+    assert _result(capsys)["accepted"] == 1
+    assert main(blinded + ["--execute", "--retry"]) == 0
+    assert _result(capsys)["eligible"] == 0
+    assert main(blinded + ["--export"]) == 0
+    assert _result(capsys)["attempts"][0]["suggestion"] == "operation_failed"
+
+
+def test_invalid_challenge_mode_has_no_provider_side_effects(blinded, monkeypatch, capsys):
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: pytest.fail("mixed mode"))
+    assert main(blinded + ["--export", "--retry"]) == 2
+    assert _result(capsys)["error"] == "invalid_challenge_mode"
+
+
+def test_pilot_does_not_accept_abbreviated_execution_flag(tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        main(
+            ["--store", str(tmp_path / "store"), "pilot", "PLF-001", "--example", "exit", "--exec"]
+        )
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "observation,mode,basis",
+    [
+        (_waiting_review(), "observed", "review_wait"),
+        (_evaluation(), "observed", "task_wait"),
+        (event(code="DSL-DIGEST"), "catalog", "catalog"),
+    ],
+)
+def test_adviser_input_preview_matches_provider_without_disclosing_event(
+    pulse, monkeypatch, capsys, observation, mode, basis
+):
+    calls = []
+    monkeypatch.setattr(provider.shutil, "which", lambda _: "oqllm")
+
+    def invoke(args, timeout):
+        calls.append(args)
+        return "ok", b"A"
+
+    monkeypatch.setattr(provider, "_execute", invoke)
+    pulse.feed([observation])
+    assert pulse.sync(tickets=True)["linked"] == 1
+    row = pulse.record("PLF-001")
+    assert main(["--store", str(pulse.root), "show", "PLF-001", "--advice-input"]) == 0
+    data = _result(capsys)
+    assert not calls and not row["opinions"]
+    assert data["basis"] == basis and data["mode"] == mode and data["authority"] == "none"
+    assert row["case_id"] not in str(data) and "PLF-001" not in str(data)
+    assert "never-copy" not in str(data) and "do=private" not in str(data)
+    assert data == pulse.advice_input(row["card"])
+    assert data["description"] in data["qwen_prompt"] and len(data["options"]) == 3
+    assert data["question"]
+    pulse.advise("PLF-001", models=(provider.QWEN,))
+    assert len(calls) == 1 and calls[0][-1] == data["qwen_prompt"]
+
+
+def test_summary_distinguishes_unattempted_missing_and_recovered_responses(pulse, monkeypatch):
+    record = open_case(pulse)
+    pulse.feed([_waiting_review(2)])
+    monkeypatch.setattr(provider.shutil, "which", lambda _: "oqllm")
+    replies = iter([("timeout", b""), ("ok", b"C"), ("ok", b"operation_failed")])
+    monkeypatch.setattr(provider, "_execute", lambda *a, **k: next(replies))
+    pulse.advise(record["card"])
+    coverage = pulse.summary()["advice_coverage"]
+    assert coverage[provider.D1] == {
+        "not_attempted": 1,
+        "first_accepted": 0,
+        "first_missing": 1,
+        "recovered": 0,
+        "accepted": 0,
+        "missing": 1,
+    }
+    assert coverage[provider.QWEN]["first_accepted"] == 1
+    pulse.advise(record["card"])
+    updated = pulse.summary()["advice_coverage"]
+    assert updated[provider.D1] == {
+        "not_attempted": 1,
+        "first_accepted": 0,
+        "first_missing": 1,
+        "recovered": 1,
+        "accepted": 1,
+        "missing": 0,
+    }
+    assert updated[provider.QWEN] == coverage[provider.QWEN]
+    assert pulse.record("PLF-001")["review"] is None
+
+
+def _reconciliation(reason="blocked", failure=""):
+    record = event(source="validator-agent")
+    record.update(schema=URT, repository="org/repo", stage="completed")
+    record["uri"]["raw"] = "proc://subactor/validator-agent/local-reconcile-blocked"
+    metadata = record["metadata"]
+    metadata.update(
+        repository=record["repository"],
+        reconcile_status="blocked",
+        reason=reason,
+        failure_class=failure,
+    )
+    checksum = digest(metadata)
+    record["event_id"] = f"val-rec-{checksum[:12]}-{record['urt']['at_us']}"
+    record["outputs"] = [
+        {
+            "role": "reconcile_outcome",
+            "urn": "urn:uritime:validator:reconcile:blocked",
+            "digest": "ni:///sha-256;" + checksum,
+        }
+    ]
+    return record
+
+
+@pytest.mark.parametrize("reason", ["ci_blocked", "git_conflict", "blocked", "unlisted"])
+def test_validator_report_can_carry_a_bound_blocked_outcome(reason):
+    entry = detect(_reconciliation(reason))[0]
+    assert entry.signal == "operation_blocked" and entry.outcome == "blocked"
+    assert entry.basis == ("review_wait" if reason == "ci_blocked" else "task_wait")
+    assert "unlisted" not in repr(entry) and "never-copy" not in repr(entry)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "route",
+        "hash",
+        "metadata",
+        "role",
+        "urn",
+        "duplicate",
+        "timestamp",
+        "repo",
+        "source",
+        "schema",
+        "stage",
+        "id",
+        "missing",
+        "malformed",
+    ],
+)
+def test_unbound_validator_record_cannot_suppress_a_check_failure(change):
+    row = _reconciliation()
+    output = row["outputs"][0]
+    if change == "route":
+        row["uri"]["raw"] += "-other"
+    elif change == "hash":
+        output["digest"] += "0"
+    elif change == "metadata":
+        row["metadata"]["reason"] = "updated"
+    elif change == "role":
+        output["role"] = "other"
+    elif change == "urn":
+        output["urn"] += "-other"
+    elif change == "duplicate":
+        row["outputs"].append(output)
+    elif change == "timestamp":
+        row["urt"]["at_us"] += 1
+    elif change == "repo":
+        row["repository"] += "-other"
+    elif change == "source":
+        row["source"] = "onedev-agent"
+    elif change == "schema":
+        row["schema"] = BUS
+    elif change == "stage":
+        row["stage"] = "other"
+    elif change == "id":
+        row["event_id"] += "0"
+    elif change == "missing":
+        del row["outputs"]
+    elif change == "malformed":
+        row["outputs"] = {"role": "reconcile_outcome"}
+    result = detect(row)[0]
+    assert result.signal == "verification_failed" and result.outcome is None
+    if row["source"] == "validator-agent":
+        assert result.basis == "catalog"
+
+
+def test_reconcile_outcome_preserves_concrete_failure_class():
+    result = detect(_reconciliation(failure="env_drift"))[0]
+    assert result.signal == "version_drift" and result.outcome == "blocked"
+    assert result.basis == "catalog"
+
+
+@pytest.mark.parametrize("field", [[], {}, 1, None])
+def test_malformed_failure_class_cannot_select_an_observed_block(field):
+    result = detect(_evaluation(failure=field))[0]
+    assert result.signal == "operation_failed" and result.basis == "catalog"

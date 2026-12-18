@@ -1,4 +1,4 @@
-"""OQLLM advisers. Model input is constructed solely from the installed Live vocabulary."""
+"""OQLLM advisers. Accept closed observations, verified fixtures and the Live vocabulary."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import urllib.request
 from wellmanifest_live.operations.check import Catalog
 
 from .detector import load
+from .observation import OPTIONS, TEXT
 from .store import ensure
 
 API = "https://api.oqllm.com"
@@ -37,10 +38,47 @@ def choices(name, catalog):
     return sorted(list(dict.fromkeys([name, *alternatives[group]]))[:3])
 
 
-def _prompt(name, options, catalog):
-    text = catalog.rules[name]["summary"]
+TASK = "Which signal best describes the observed task?"
+
+
+def _question(selector, catalog, questions=None):
+    if selector.startswith("scene-") or questions is not None:
+        from .challenge import question
+
+        text, options = question(questions, selector)
+        return text, options, TASK
+    if selector.startswith("obs-"):
+        basis = selector[4:]
+        ensure(basis in TEXT, "unknown_observation")
+        return TEXT[basis], OPTIONS, TASK
+    options = choices(selector, catalog)
+    return catalog.rules[selector]["summary"], options, "What signal best matches the observation?"
+
+
+def _prompt(text, options, question):
     menu = " ".join(f"{letter}={item}" for letter, item in zip("ABC", options, strict=True))
-    return f"{text} Choose the most likely issue. {menu}. Reply with just A, B or C. /no_think"
+    instruction = TASK if question == TASK else "Choose the most likely issue."
+    return f"{text} {instruction} {menu}. Reply with just A, B or C. /no_think"
+
+
+def selector_for(row, observation):
+    basis = observation["basis"]
+    return "obs-" + basis if basis in TEXT else row["signal"]
+
+
+def preview(row, observation, catalog):
+    """Show the current fixed adviser inputs without sending a request."""
+    text, options, question = _question(selector_for(row, observation), catalog)
+    basis = observation["basis"]
+    return {
+        **observation,
+        "mode": "observed" if basis in TEXT else basis,
+        "description": text,
+        "question": question,
+        "options": list(options),
+        "qwen_prompt": _prompt(text, options, question),
+        "authority": "none",
+    }
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -50,8 +88,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _decision(name, timeout):
     """Private child of oqllm run exec. Only the chosen class crosses stdout."""
-    catalog = Catalog()
-    options = choices(name, catalog)
+    questions = sys.stdin.buffer.read(4097) if name.startswith("scene-") else None
+    text, options, question = _question(name, Catalog(), questions)
     if os.environ.get("OQLLM_API") != API or os.environ.get("OQLLM_MODEL") != D1:
         return 2
     credential = os.environ.get("OQLLM_API_KEY")
@@ -61,12 +99,12 @@ def _decision(name, timeout):
         "model": D1,
         "offline": True,
         "timeout": max(1, min(100, int(timeout) - 2)),
-        "state": {"request": catalog.rules[name]["summary"]},
+        "state": {"request": text},
         "questions": [
             {
                 "id": "diagnosis",
                 "type": "choice",
-                "question": "What signal best matches the observation?",
+                "question": question,
                 "options": options,
             }
         ],
@@ -82,7 +120,10 @@ def _decision(name, timeout):
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
-            result = load(response.read(65537))
+            raw = response.read(65537)
+            if len(raw) > 65536:
+                return 3
+            result = load(raw)
     except (OSError, ValueError, RecursionError):
         return 2
     if (
@@ -91,7 +132,8 @@ def _decision(name, timeout):
         or result.get("requested_model", D1) != D1
         or result.get("decision_source") != "native_d1"
         or not isinstance(result.get("answers"), dict)
-        or result["answers"].get("diagnosis") not in options
+        or set(result["answers"]) != {"diagnosis"}
+        or result["answers"]["diagnosis"] not in options
     ):
         return 3
     print(result["answers"]["diagnosis"])
@@ -159,9 +201,9 @@ def _execute(args, timeout, *, cwd=None, environment=None, job=None):
                     process.kill()
 
 
-def advise(name, model, catalog, *, timeout):
+def advise(name, model, catalog, *, timeout, questions=None):
     ensure(model in MODELS and math.isfinite(timeout) and 1 <= timeout <= 180, "model_or_timeout")
-    options = choices(name, catalog)
+    text, options, question = _question(name, catalog, questions)
     tool = shutil.which("oqllm")
     status, choice = "unavailable", None
     if tool:
@@ -181,9 +223,12 @@ def advise(name, model, catalog, *, timeout):
                 str(timeout),
             ]
         else:
-            args = [tool, "chat", "-m", QWEN, _prompt(name, options, catalog)]
+            args = [tool, "chat", "-m", QWEN, _prompt(text, options, question)]
         try:
-            status, raw = _execute(args, timeout)
+            if model == D1 and questions is not None:
+                status, raw = _execute(args, timeout, job=questions)
+            else:
+                status, raw = _execute(args, timeout)
             if status == "ok":
                 if model == D1:
                     candidate = raw.decode("ascii")
