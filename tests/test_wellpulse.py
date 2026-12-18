@@ -1769,3 +1769,102 @@ def test_reconcile_outcome_preserves_concrete_failure_class():
 def test_malformed_failure_class_cannot_select_an_observed_block(field):
     result = detect(_evaluation(failure=field))[0]
     assert result.signal == "operation_failed" and result.basis == "catalog"
+
+
+def _deferred_cycle():
+    row = event(status="degraded", source="process-envelope")
+    row.update(
+        schema=URT,
+        stage="completed",
+        log_type="lifecycle",
+        uri={"raw": "proc://subactor/process-envelope/daemon-cycle"},
+        inputs=[],
+        outputs=[],
+        metadata={
+            "daemon_status": "deferred_planfile_busy",
+            "applied": "0",
+            "evaluated": "0",
+            "in_flight": "-1",
+        },
+        summary="never-copy-this-message",
+    )
+    return row
+
+
+def test_deferred_planfile_cycle_records_a_wait_without_naming_a_cause(pulse):
+    row = _deferred_cycle()
+    (result,) = detect(row)
+    assert (result.signal, result.basis, result.outcome) == (
+        "operation_blocked",
+        "task_wait",
+        "blocked",
+    )
+    pulse.feed([row])
+    assert pulse.sync(tickets=True)["linked"] == 1
+    request = pulse.advice_input("PLF-001")
+    assert request["basis"] == "task_wait" and request["mode"] == "observed"
+    assert request["authority"] == "none"
+    for text in ("never-copy", "deferred_planfile_busy", "daemon-cycle", "process-envelope"):
+        assert text not in str(request)
+    assert pulse.feed([row])["replayed"] == 1
+    assert pulse.verify(links=True)["tickets"] == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema": BUS},
+        {"source": "other"},
+        {"kind": "sensor"},
+        {"log_type": "deployment"},
+        {"stage": "started"},
+        {"uri": {"raw": "proc://test/daemon-cycle"}},
+        {"uri": {"raw": "proc://subactor/process-envelope/daemon-cycle?unexpected"}},
+        {"uri": "proc://subactor/process-envelope/daemon-cycle"},
+        {"inputs": None},
+        {"outputs": [{}]},
+        {"urt": {}, "at_us": 1},
+    ],
+)
+def test_deferred_planfile_cycle_requires_the_complete_urtlog_shape(change):
+    row = _deferred_cycle()
+    row.update(change)
+    (result,) = detect(row)
+    assert (result.signal, result.basis, result.outcome) == ("event_invalid", "catalog", None)
+
+
+def test_deferred_planfile_cycle_without_urt_preserves_event_identity():
+    row = _deferred_cycle()
+    row["at_us"] = row.pop("urt")["at_us"]
+    (result,) = detect(row)
+    assert result.signal == "event_invalid" and result.outcome is None
+    assert result.identity == digest([URT, row["source"], row["event_id"], row["at_us"]])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"daemon_status": "backpressure_paused"},
+        {"applied": "1"},
+        {"evaluated": 0},
+        {"in_flight": "0"},
+        {"failure_class": "code_defect"},
+        {"reason": "other"},
+    ],
+)
+def test_deferred_planfile_cycle_requires_consistent_metadata(change):
+    row = _deferred_cycle()
+    row["metadata"].update(change)
+    (result,) = detect(row)
+    assert (result.signal, result.basis, result.outcome) == ("event_invalid", "catalog", None)
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [("succeeded", None), ("failed", "operation_failed"), ("DEGRADED", "event_invalid")],
+)
+def test_deferred_planfile_cycle_does_not_override_other_states(status, expected):
+    row = _deferred_cycle()
+    row["status"] = status
+    (result,) = detect(row)
+    assert result.signal == expected and result.outcome is None

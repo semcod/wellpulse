@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "wellpulse",
   "kind": "information",
-  "version": 4,
+  "version": 5,
   "title": "Operating the sensor and reviewing diagnoses",
   "status": "draft",
   "owner": "semcod/wellpulse",
@@ -11,7 +11,7 @@
   "created": "2026-12-17",
   "updated": "2026-12-18",
   "review_after": "2027-03-18",
-  "source_revision": "cc57a84859367914441737023598757a6e3d1495",
+  "source_revision": "9e108a3f7519236db5351d375eacdbbd5845aa20",
   "affected_repositories": ["semcod/wellpulse"],
   "evidence": [
     "repo://semcod/wellpulse/src/wellpulse/observation.py",
@@ -196,6 +196,23 @@ the vocabulary and its first evidence digest. Legacy cases retain their
 original votes, links and generated cards. A missing binding on a new case
 blocks advice and verification. Grouped repeats never replace the first cue.
 Keep one compatible writer version per store.
+
+### Recognize a deferred Planfile cycle
+
+From 0.4.1, the detector recognizes a completed Process Envelope lifecycle
+log that reports `degraded` with `daemon_status=deferred_planfile_busy`.
+It checks the URTLog version, source, exact route and timestamp. Inputs and
+outputs must be empty. The metadata must contain just the daemon status,
+zero applied, zero evaluated and an unknown in-flight count (`-1`).
+The [synthetic regression](../../tests/test_wellpulse.py) also exercises
+unexpected producers, counters, fields and statuses.
+
+The case records `operation_blocked`. The two advisers see the fixed
+`task_wait` cue. A timeout, lost connection or service response can
+produce the same observation. Check separate evidence before attributing
+a cause. If a previous case recorded `event_invalid`, review the corrected
+label with evidence and use `assess` on the original input. Replaying the
+event preserves the original verdict and ticket links.
 
 ### Review a case
 
@@ -429,7 +446,7 @@ left it out of the verified regression set.
 
 ```dsl
 DOCUMENT WELLPULSE_ADOPTION
-VERSION 4
+VERSION 5
 MODE STRICT
 PURPOSE "Check detector adoption and declared verification"
 POLICY "semcod.welllint/standard/v1"

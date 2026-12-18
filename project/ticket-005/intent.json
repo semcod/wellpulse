@@ -1,0 +1,113 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-005",
+  "summary": "Recognize deferred Planfile cycles from the Process Envelope daemon",
+  "workstream": "integration",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-005/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "docs/information/wellpulse.md",
+    "pyproject.toml",
+    "src/wellpulse/detector.py",
+    "src/wellpulse/observation.py",
+    "tests/test_wellpulse.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "9e108a3f7519236db5351d375eacdbbd5845aa20",
+    "targetBranch": "main",
+    "outcome": "Recognize a verified Process Envelope cycle deferred by the Planfile queue as blocked work, while preserving the previous review and leaving the immediate transport cause unconfirmed.",
+    "nonGoals": [
+      "No raw events, deployment, release, shared Planfile writes or inferred transport cause.",
+      "No retroactive relabeling, provider privileges or changes to the producer."
+    ],
+    "complexity": "L",
+    "estimatedMinutes": 55,
+    "budgets": {
+      "maxAffectedComponents": 4,
+      "maxImplementationFiles": 6,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Match the producer and the closed deferred-cycle envelope. Supply the existing task_wait observation and operation_blocked category without disclosing raw context or changing any stored case.",
+      "components": [
+        {
+          "name": "evidence",
+          "paths": [
+            "src/wellpulse/observation.py",
+            "src/wellpulse/detector.py"
+          ]
+        },
+        {
+          "name": "verification",
+          "paths": [
+            "tests/test_wellpulse.py"
+          ]
+        },
+        {
+          "name": "guide",
+          "paths": [
+            "docs/information/wellpulse.md"
+          ]
+        },
+        {
+          "name": "version",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the rule through independent review. Historical cases, opinions and review evidence keep their original interpretation."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Recognize a verified deferred Planfile cycle and keep unrelated degraded inputs, malformed records and lookalikes outside the new rule."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Recheck the earlier review in a private isolated store. Verify links, prior opinions and replay without rewriting the existing diagnosis."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q",
+          "./project/governance-check.sh",
+          "wellman check --json"
+        ],
+        "evidence": "Cover the producer boundary and adviser input in tests, check the installed artifact and document the scope and limits of the inference."
+      }
+    ]
+  }
+}
