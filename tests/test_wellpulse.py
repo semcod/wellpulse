@@ -1148,6 +1148,155 @@ def _evaluation(outcome="blocked", failure="unknown", code="", i=1):
     return record
 
 
+# Synthetic vectors from URTLog's build_operation_evaluation and record_operation_evaluation.
+_LEASE_VECTORS = {
+    "BLOCKED_FOREIGN_LEASE": ("7271cd59af6f00474d3aaa80", "b6cb53e37e485e7bc0d41c78b50c1b43"),
+    "BLOCKED_POLICY_DISABLED_FOREIGN_LEASE": (
+        "39f467b61f824531d37d4707",
+        "5a39596bf057c644f215fa03b352d5c4",
+    ),
+    "BLOCKED_VERIFICATION_FAILED": ("5d5f3cdc179e6a204cf0fc8a", "cb111e79de431868ce71ac96965d0c8e"),
+}
+
+
+def _repair_evaluation(reason="BLOCKED_FOREIGN_LEASE"):
+    fingerprint, evaluation = _LEASE_VECTORS[reason]
+    target = "urn:heyasa:repair:0123456789abcdef"
+    subject = "heyasa-repair-0123456789abcdef"
+    row = _evaluation(failure="state_corruption")
+    row.update(
+        actor="heyasa-orchestrator",
+        owner_principal="example/owner",
+        log_type="audit",
+        stage="completed",
+        repository="example/widget",
+        event_id=f"eval-{evaluation}",
+        at_us=1,
+        run_id=subject,
+        causation_id=subject,
+        inputs=[{"role": "target", "urn": target}],
+        outputs=[{"role": "evaluation", "urn": f"urn:uritime:evaluation:{evaluation}"}],
+    )
+    row["metadata"] = {
+        "schema": "uritime.urtlog.operation-evaluation/v1",
+        "executor": "heyasa:self-repair",
+        "state_clean": True,
+        "duration_ms": 0.0,
+        "progress_delta": 0,
+        "outcome": "blocked",
+        "failure_class": "state_corruption",
+        "failure_fingerprint": fingerprint,
+        "reason_code": f"pr-23:{reason}",
+        "subject_event_id": subject,
+        "target_urn": target,
+        "repository": row["repository"],
+        "score": 35,
+        "next_action": "run_deterministic_repair",
+        "diagnosis_accurate": None,
+    }
+    return row
+
+
+@pytest.mark.parametrize(
+    "reason", ["BLOCKED_FOREIGN_LEASE", "BLOCKED_POLICY_DISABLED_FOREIGN_LEASE"]
+)
+def test_foreign_lease_wait_stays_visible_and_replayable(pulse, reason):
+    row = _repair_evaluation(reason)
+    wrapped = {"record_json": json.dumps(row)}
+    report = detect(wrapped)[0]
+    assert (report.signal, report.outcome, report.basis) == (
+        "operation_blocked",
+        "blocked",
+        "task_wait",
+    )
+    assert report == detect(row)[0]
+    assert pulse.feed([row])["created"] == 1
+    assert pulse.feed([wrapped])["replayed"] == 1
+    assert not pulse.sync(tickets=True)["failures"]
+    case = pulse.record("planfile://ticket/PLF-001")
+    assert case["signal"] == "operation_blocked" and case["ticket"]["state"] == "active"
+    advice = pulse.advice_input(case["card"])
+    assert "was blocked" in advice["qwen_prompt"]
+    for token in ("example/widget", "example/owner", "0123456789abcdef", reason):
+        assert token not in repr((case, report, advice))
+    assert pulse.verify(links=True)["tickets"] == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("source", "other"),
+        ("schema", BUS),
+        ("kind", "intent"),
+        ("stage", "started"),
+        ("log_type", "error"),
+        ("actor", "other"),
+        ("owner_principal", "example/other"),
+        ("urt", {}),
+        ("repository", "example/other"),
+        ("run_id", "other"),
+        ("causation_id", "other"),
+        ("event_id", "eval-other"),
+        ("uri", {"raw": "proc://uritime/urtlog/evaluate-operation?other"}),
+        ("inputs", []),
+        ("outputs", [{"role": "evaluation", "urn": "urn:other"}]),
+        ("metadata.schema", "other"),
+        ("metadata.executor", "other"),
+        ("metadata.state_clean", False),
+        ("metadata.state_clean", 1),
+        ("metadata.duration_ms", 5),
+        ("metadata.score", 100),
+        ("metadata.next_action", "complete"),
+        ("metadata.progress_delta", False),
+        ("metadata.diagnosis_accurate", False),
+        ("metadata.outcome", "failed"),
+        ("metadata.reason_code", "pr-23:BLOCKED_FOREIGN_LEASE extra"),
+        ("metadata.reason_code", "pr-24:BLOCKED_FOREIGN_LEASE"),
+        ("metadata.reason_code", ["pr-23:BLOCKED_FOREIGN_LEASE"]),
+        ("metadata.failure_fingerprint", "0" * 24),
+        ("metadata.subject_event_id", "other"),
+        ("metadata.target_urn", "urn:other"),
+        ("metadata.repository", "example/other"),
+        ("metadata.reason", "conflict"),
+    ],
+)
+def test_inconsistent_lease_wait_preserves_specific_failure(field, value):
+    row = _repair_evaluation()
+    parent, _, name = field.rpartition(".")
+    (row[parent] if parent else row)[name] = value
+    report = detect(row)[0]
+    assert (report.signal, report.basis) == ("state_corruption", "catalog")
+
+
+def test_corrected_lease_case_keeps_its_original_diagnosis_and_ticket(pulse, monkeypatch):
+    row = _repair_evaluation()
+    with monkeypatch.context() as old:
+        old.setattr("wellpulse.detector.foreign_lease_wait", lambda *_: False)
+        assert pulse.feed([row])["created"] == 1
+        assert not pulse.sync(tickets=True)["failures"]
+        prior = pulse.record("PLF-001")
+        assert prior["signal"] == "state_corruption"
+        proof = b"reviewed synthetic lease wait"
+        request = decision(prior, proof, "corrected", "operation_blocked")
+        pulse.review(dict(request, reviewer="pilot"), proof)
+        assert not pulse.assess(prior["card"], row)["matched"]
+    assert pulse.assess("planfile://ticket/PLF-001", row)["matched"]
+    assert pulse.feed([row])["replayed"] == 1
+    assert pulse.record(prior["card"])["signal"] == "state_corruption"
+    assert pulse.sync(tickets=True)["notes"] == 1
+    assert pulse.sync(tickets=True)["notes"] == 0
+    assert pulse.verify(links=True)["verdicts"] == {"corrected": 1}
+
+
+def test_unrelated_repair_and_stronger_diagnostics_keep_their_class():
+    assert detect(_repair_evaluation("BLOCKED_VERIFICATION_FAILED"))[0].signal == "state_corruption"
+    row = _repair_evaluation()
+    row["metadata"]["failure_class"] = "policy_conflict"
+    assert detect(row)[0].signal == "policy_violation"
+    row["metadata"]["code"] = "DEADLINE_EXCEEDED"
+    assert detect(row)[0].signal == "execution_timeout"
+
+
 @pytest.mark.parametrize(
     "outcome,failure,code,signal,basis",
     [

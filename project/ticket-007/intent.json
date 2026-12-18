@@ -1,0 +1,108 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-007",
+  "summary": "Classify verified foreign lease reports as blocked operations",
+  "workstream": "integration",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P2",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-007/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "docs/information/wellpulse.md",
+    "pyproject.toml",
+    "src/wellpulse/detector.py",
+    "src/wellpulse/observation.py",
+    "tests/test_wellpulse.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "af2b4f37b65244a70946f52177cc7a7001f55e4c",
+    "targetBranch": "main",
+    "outcome": "Distinguish a reported wait for another writer from corruption when the evaluation producer maps lease terminology to a broad failure class. Keep the case actionable and let reviewers verify corrected labels through Planfile.",
+    "nonGoals": [
+      "No raw observations, owner records, public Planfile effects, lease handling, policy changes, release, deployment or new dependencies.",
+      "Do not edit the evaluator, Heyasa, Live or any historical verdict."
+    ],
+    "complexity": "M",
+    "estimatedMinutes": 58,
+    "budgets": {
+      "maxAffectedComponents": 3,
+      "maxImplementationFiles": 6,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Match a complete, internally consistent operation evaluation with an explicit reason, blocked outcome and clean state. Keep ambiguous input and stronger evidence on the existing classification path. Use the existing Live category and fixed advisory cue.",
+      "components": [
+        {
+          "name": "evidence",
+          "paths": [
+            "src/wellpulse/detector.py",
+            "src/wellpulse/observation.py"
+          ]
+        },
+        {
+          "name": "verification",
+          "paths": [
+            "tests/test_wellpulse.py"
+          ]
+        },
+        {
+          "name": "distribution",
+          "paths": [
+            "docs/information/wellpulse.md",
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the classifier in a reviewed change. Receipts, prior diagnoses, links and feedback stay intact."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Classify a verified producer-shaped lease wait as operation_blocked. Retain ordinary failure classes and do not silence events or trust free text."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py"
+        ],
+        "evidence": "Reject incomplete and contradictory examples. Verify replay, reviewer corrections, historical links, idempotent Planfile synchronization and the closed model vocabulary."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q tests/test_wellpulse.py",
+          "./project/governance-check.sh",
+          "wellman check --json"
+        ],
+        "evidence": "Check the existing Live examples and stack gates. Document the evidence and limits and align the local patch version."
+      }
+    ]
+  }
+}
