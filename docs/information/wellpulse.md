@@ -3,7 +3,7 @@
   "schema": "wellmanifest.docs/document/v1",
   "id": "wellpulse",
   "kind": "information",
-  "version": 6,
+  "version": 7,
   "title": "Operating the sensor and reviewing diagnoses",
   "status": "draft",
   "owner": "semcod/wellpulse",
@@ -11,7 +11,7 @@
   "created": "2026-12-17",
   "updated": "2026-12-18",
   "review_after": "2027-03-18",
-  "source_revision": "24186c3299c4fa9910afa3e8b9f5e77fc67847d9",
+  "source_revision": "af2b4f37b65244a70946f52177cc7a7001f55e4c",
   "affected_repositories": ["semcod/wellpulse"],
   "evidence": [
     "repo://semcod/wellpulse/src/wellpulse/declarations.py",
@@ -201,6 +201,34 @@ the vocabulary and its first evidence digest. Legacy cases retain their
 original votes, links and generated cards. A missing binding on a new case
 blocks advice and verification. Grouped repeats never replace the first cue.
 Keep one compatible writer version per store.
+
+### Review a reported wait for another writer
+
+Version 0.4.3 recognizes two explicit reasons on a completed repair
+evaluation. Both `pr-23:BLOCKED_FOREIGN_LEASE` and
+`pr-23:BLOCKED_POLICY_DISABLED_FOREIGN_LEASE` describe a wait. The
+number identifies a pull request. Some producers also attach the broad
+`state_corruption` class to those reports.
+
+Wellpulse records `operation_blocked` only when the
+[operation evaluation](https://github.com/uritime/urtlog/blob/b19d32d3cae38252f669ddc6340b53df128f7952/src/urtlog/evaluation.py#L406-L453)
+reports a blocked outcome with a clean state, zero progress and zero
+duration. It checks the exact producer profile, reason, failure fingerprint,
+subject, target and evaluation references. The
+[synthetic tests](../../tests/test_wellpulse.py) cover both reasons,
+contradictory inputs and an unrelated repair. Incomplete evidence leaves
+the ordinary classification in place.
+
+Review the reported wait against independent evidence. Matching digests
+establish consistency only. The sensor cannot verify current ownership,
+change a lease or authorize a takeover. Advisers see the same fixed
+`task_wait` cue as for other blocked operations.
+
+For an earlier misclassification, record a `corrected` review with
+`corrected_signal=operation_blocked` and the evidence digest. Run
+`assess` against the original observation to check the reviewed expectation.
+The original card keeps its diagnosis and ticket link. Feeding the same
+observation again leaves the case count unchanged.
 
 ### Recognize a deferred Planfile cycle
 
@@ -488,7 +516,7 @@ left it out of the verified regression set.
 
 ```dsl
 DOCUMENT WELLPULSE_ADOPTION
-VERSION 6
+VERSION 7
 MODE STRICT
 PURPOSE "Check detector adoption and declared verification"
 POLICY "semcod.welllint/standard/v1"

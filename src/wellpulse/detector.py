@@ -10,7 +10,13 @@ from dataclasses import dataclass
 
 from wellmanifest_live.operations.check import canonical, digest
 
-from .observation import deferred_planfile_cycle, evaluation_outcome, reconciliation_blocked, select
+from .observation import (
+    deferred_planfile_cycle,
+    evaluation_outcome,
+    foreign_lease_wait,
+    reconciliation_blocked,
+    select,
+)
 
 BUS = "uritime.uribus.record/v1"
 URT = "uritime.urtlog.record/v2"
@@ -245,7 +251,15 @@ def _detect(raw, received_at_us, tutorial):
             and raw_failure in ("", "none", "unknown")
         ):
             signal = "operation_blocked"
-        basis = select(who, activity, status, raw_failure, declared, waiting, signal)
+        if (
+            kind == URT
+            and declared == "blocked"
+            and signal == "state_corruption"
+            and foreign_lease_wait(row, meta)
+        ):
+            signal, basis = "operation_blocked", "task_wait"
+        else:
+            basis = select(who, activity, status, raw_failure, declared, waiting, signal)
         repo = _string(row.get("repository") or meta.get("repository"))
         # Ignore volatile attempts, run IDs and Git revisions when grouping an episode.
         detail = (
