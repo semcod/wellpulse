@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from wellmanifest_live.operations.check import canonical, digest
 
-from .observation import evaluation_outcome, reconciliation_blocked, select
+from .observation import deferred_planfile_cycle, evaluation_outcome, reconciliation_blocked, select
 
 BUS = "uritime.uribus.record/v1"
 URT = "uritime.urtlog.record/v2"
@@ -197,6 +197,8 @@ def detect(raw: dict | bytes | str, *, received_at_us: int | None = None) -> lis
         raw_failure = meta.get("failure_class", "")
         failure = _string(raw_failure)
         declared = evaluation_outcome(who, activity, route, status, meta)
+        if kind == URT and who == "process-envelope" and deferred_planfile_cycle(row, meta):
+            status = declared = "blocked"
         if (
             kind == URT
             and who == "validator-agent"

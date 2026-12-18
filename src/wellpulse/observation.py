@@ -37,6 +37,29 @@ def evaluation_outcome(who, activity, route, status, metadata):
     return None
 
 
+def deferred_planfile_cycle(record, metadata):
+    """Match the daemon's deferred queue read without guessing the exception."""
+    uri = record.get("uri")
+    deferred = {
+        "daemon_status": "deferred_planfile_busy",
+        "applied": "0",
+        "evaluated": "0",
+        "in_flight": "-1",
+    }
+    return (
+        record.get("kind") == "log"
+        and record.get("log_type") == "lifecycle"
+        and record.get("stage") == "completed"
+        and record.get("status") == "degraded"
+        and isinstance(uri, dict)
+        and uri.get("raw") == "proc://subactor/process-envelope/daemon-cycle"
+        and "at_us" in record.get("urt", {})
+        and record.get("inputs") == []
+        and record.get("outputs") == []
+        and metadata == deferred
+    )
+
+
 def reconciliation_blocked(record, route, metadata, at):
     """Match the Validator's completed URTLog report, including its bound output.
 
