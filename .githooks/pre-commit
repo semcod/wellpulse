@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# new-project-installer: v1
 # Managed adopter hook: bind implementation to an active ticket. The payload
 # is separate from the hub's live hook so later runtime composition does not
 # mutate the standard source's own enforcement while it is executing.

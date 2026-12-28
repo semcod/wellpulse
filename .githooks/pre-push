@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# new-project-installer: v1
 # Git invokes this before a push. Delivery reaches the declared target branch only
 # through a reviewed pull request merged by the validator; a direct push skips
 # review, required checks and CI (GOV-PUSH-001). Repositories whose delivery

@@ -557,15 +557,33 @@ def _ancestor(root: Path, older: str, newer: str) -> bool:
 
 def _linear_series(root: Path, base: str, head: str) -> list[str] | None:
     """Return the exact single-parent chain from base to head, or fail closed."""
-    raw = _git(root, "rev-list", "--reverse", "--ancestry-path", f"{base}..{head}", check=False)
-    commits = raw.splitlines() if raw else []
-    if not commits:
+    if not (SHA_RE.fullmatch(base) and SHA_RE.fullmatch(head)):
         return None
+    raw = _git(
+        root,
+        "rev-list",
+        "--reverse",
+        "--ancestry-path",
+        "--parents",
+        f"{base}..{head}",
+        "--",
+        check=False,
+    )
+    lines = raw.splitlines() if raw else []
+    if not lines:
+        return None
+    commits: list[str] = []
     previous = base
-    for commit in commits:
-        parents = _git(root, "show", "-s", "--format=%P", commit, check=False).split()
-        if parents != [previous]:
+    seen = {base}
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2:
             return None
+        commit, parent = parts
+        if not SHA_RE.fullmatch(commit) or commit in seen or parent != previous:
+            return None
+        commits.append(commit)
+        seen.add(commit)
         previous = commit
     return commits if previous == head else None
 

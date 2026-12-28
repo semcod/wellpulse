@@ -33,8 +33,8 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 
 [tool.wellmanifest]
-standard = "0.20.176"
-revision = "fbb3607dee7f8048f9b960e6d38a3d64dfb49949"
+standard = "0.20.187"
+revision = "e7895913f0be893087defc5517ccdee5f36a7b0f"
 gate = "project/governance-check.sh"
 
 [tool.ruff]

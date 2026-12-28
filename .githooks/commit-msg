@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# new-project-installer: v1
 # Git invokes this after the message is available and before creating a commit.
 # Staged scope and active-ticket checks remain in the pre-commit hook.
 set -euo pipefail

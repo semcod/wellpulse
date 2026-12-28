@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://wellmanifest.dev/schemas/new-project/terminal-receipt-registry.v1.schema.json",
+  "$id": "https://wellmanifest.com/schemas/new-project/terminal-receipt-registry.v1.schema.json",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "repositoryRef", "receipts"],
