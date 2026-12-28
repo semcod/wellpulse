@@ -253,7 +253,7 @@ def first_adoption_transaction(root, primary, request, lease_raw, intent_raw, ac
     receipt_bytes = raw(primary / BOOTSTRAP_RECEIPT)
     require(sha(receipt_bytes) == request['bootstrapReceiptSha256'], 'bootstrap_receipt_changed')
     receipt = store.decode(receipt_bytes)
-    require(receipt.get('bootstrapKind') == 'fresh', 'fresh_bootstrap_receipt_required')
+    require(receipt.get('bootstrapKind') in {'fresh', 'legacy-scaffold'}, 'first_adoption_bootstrap_receipt_required')
     common = store.git(primary, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     start.validate_bootstrap_receipt(primary, receipt, head, common)
     manifest = store.decode(raw(primary / '.governance/manifest.json'))

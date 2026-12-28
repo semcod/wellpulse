@@ -120,6 +120,8 @@ ENV_READ_SOURCE_FRAGMENT = (
     r"|\benvString\s*\(|\benvOptional\s*\(|\bos\.environ\b"
     r"|\bos\.getenv\s*\(|\bgetenv\s*\(|\bstd::env::var\b)"
 )
+JS_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+JS_NAME_PATH_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)*(?![\w$/+=-])")
 LOCAL_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/](?:Users|Documents|Desktop)[\\/]|/(?:home|Users)/[^/\s]+/)")
 IMMUTABLE_IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 COMPOSE_IMAGE_RE = re.compile(
@@ -1430,6 +1432,43 @@ def changed_paths(root: Path, base: str | None, head: str, explicit: list[str],
         raise RuntimeError("Git could not determine the changed-path set") from error
 
 
+def uncommitted_worktree_paths(root: Path) -> list[str]:
+    """Return tracked-dirty or untracked repo-relative paths excluded by committed --base...HEAD diffs."""
+    try:
+        tracked = git_output(root, ["diff", "--name-only", "-z", "HEAD"])
+        untracked = git_output(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return []
+    raw_paths = (tracked + untracked).decode("utf-8", "surrogateescape").split("\0")
+    return sorted({
+        path for path in raw_paths
+        if path and not path.startswith(".subactor/cache/")
+    })
+
+
+def warn_uncommitted_excluded_by_base(args: argparse.Namespace, root: Path) -> None:
+    """Warn on stderr when explicit --base skips staged or working-tree changes."""
+    if (
+        not args.base
+        or args.changed_file
+        or getattr(args, "include_worktree", False)
+        or args.head != "HEAD"
+        or args.actor == "ci"
+    ):
+        return
+    uncommitted = uncommitted_worktree_paths(root)
+    if not uncommitted:
+        return
+    preview = ", ".join(uncommitted[:5])
+    extra = f" (+{len(uncommitted) - 5} more)" if len(uncommitted) > 5 else ""
+    print(
+        f"governance-check: warning: --base {args.base} validates committed {args.base}...HEAD only; "
+        f"{len(uncommitted)} uncommitted path(s) were not checked ({preview}{extra}). "
+        "Run ./project/governance-check.sh without --base (or pass --changed-file) before committing.",
+        file=sys.stderr,
+    )
+
+
 def check_history_order(
     root: Path,
     base: str | None,
@@ -2418,6 +2457,45 @@ WELLMAN_SCAFFOLD_VERSION_RE = re.compile(
     r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
 )
+LEGACY_TICKET_CARRIER_KEYS = frozenset({
+    "activeStatuses",
+    "closedStatuses",
+    "directoryPattern",
+    "implementationStates",
+    "intentFile",
+    "nonActiveStatuses",
+    "requiredAgentFiles",
+    "requiredFiles",
+    "root",
+})
+
+
+def _unique_scaffold_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _is_valid_legacy_ticket_carrier(ticket: Any) -> bool:
+    return (
+        isinstance(ticket, dict)
+        and set(ticket) == LEGACY_TICKET_CARRIER_KEYS
+        and all(isinstance(ticket[key], str) for key in ("directoryPattern", "intentFile", "root"))
+        and all(
+            isinstance(ticket[key], list) and all(isinstance(item, str) for item in ticket[key])
+            for key in (
+                "activeStatuses",
+                "closedStatuses",
+                "implementationStates",
+                "nonActiveStatuses",
+                "requiredAgentFiles",
+                "requiredFiles",
+            )
+        )
+    )
 
 
 CONTAINER_FILE_RE = re.compile(
@@ -2472,9 +2550,22 @@ def initial_adoption_seed_paths(root: Path, base: str, revision: str,
     if legacy:
         if legacy.split(b" ", 1)[0] not in {b"100644", b"100755"}:
             return set()
-        original = json.loads(git_output(root, ["show", base + ":.governance/manifest.json"]))
+        try:
+            original = json.loads(
+                git_output(root, ["show", base + ":.governance/manifest.json"]).decode("utf-8"),
+                object_pairs_hook=_unique_scaffold_pairs,
+            )
+        except (UnicodeDecodeError, ValueError):
+            return set()
         standard = original.get("standard", {}) if isinstance(original, dict) else {}
-        if (not isinstance(original, dict) or set(original) != {"schema", "standard"}
+        allowed_keys = {"schema", "standard"}
+        if (
+            isinstance(original, dict)
+            and set(original) == {"schema", "standard", "ticket"}
+            and _is_valid_legacy_ticket_carrier(original.get("ticket"))
+        ):
+            allowed_keys = {"schema", "standard", "ticket"}
+        if (not isinstance(original, dict) or set(original) != allowed_keys
                 or original.get("schema") != "wellmanifest.manifest/v1"
                 or not isinstance(standard, dict) or set(standard) != {"id", "version"}
                 or standard.get("id") not in WELLMAN_SCAFFOLD_PROFILES
@@ -3726,6 +3817,98 @@ def _is_env_derived_constant_reference(text: str, name: str) -> bool:
     return bool(pattern.search(text))
 
 
+def _js_code_only(text: str) -> str:
+    """Return the text with comments, strings, templates and regexes blanked, at equal offsets."""
+    out = list(text)
+    blocks: list[int] = []  # open braces of each `${...}` that is being read
+    index, size, previous = 0, len(text), ""
+
+    def blank(start: int, end: int) -> int:
+        for position in range(start, min(end, size)):
+            if out[position] != "\n":
+                out[position] = " "
+        return min(end, size)
+
+    def literal_end(start: int, closing: str) -> int:
+        position, in_class = start, False
+        while position < size and text[position] != "\n":
+            char = text[position]
+            if char == "\\":
+                position += 2
+                continue
+            if closing == "/" and char in "[]":
+                in_class = char == "["
+            elif char == closing and not in_class:
+                return position + 1
+            position += 1
+        return position
+
+    def template_end(start: int) -> int:
+        position = start
+        while position < size:
+            if text[position] == "\\":
+                position += 2
+            elif text[position] == "`":
+                return position + 1
+            elif text.startswith("${", position):
+                blocks.append(0)
+                return position + 2
+            else:
+                position += 1
+        return position
+
+    while index < size:
+        char = text[index]
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            index = blank(index, size if end < 0 else end)
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = blank(index, size if end < 0 else end + 2)
+            continue
+        if char in "'\"":
+            index = blank(index, literal_end(index + 1, char))
+        elif char == "`" or (char == "}" and blocks and blocks[-1] == 0):
+            if char == "}":
+                blocks.pop()
+            index = blank(index, template_end(index + 1))
+        elif char == "/" and (
+            not previous or previous in "(,=:[!&|?{};+"
+            or re.search(r"\b(?:return|typeof|case)\s*$", text[max(0, index - 12):index])
+        ):
+            index = blank(index, literal_end(index + 1, "/"))
+        else:
+            if blocks and char in "{}":
+                blocks[-1] += 1 if char == "{" else -1
+            index += 1
+        if not char.isspace():
+            previous = char
+    return "".join(out)
+
+
+def _is_js_name_reference(code: str, start: int, end: int) -> bool:
+    """True when code (not a string or comment) assigns a name that the same file declares."""
+    match = JS_NAME_PATH_RE.match(code, start)
+    if not match or match.end() < end:
+        return False
+    name = match.group(1)
+    position = code.find(name)
+    while position >= 0:
+        stop = position + len(name)
+        before = code[max(0, position - 200):position]
+        after = code[stop:stop + 200].lstrip()
+        if not code[stop:stop + 1].isalnum() and code[stop:stop + 1] not in ("_", "$"):
+            if re.search(r"(?<![\w$.])(?:const|let|var|function\*?|class|import)\s+$", before):
+                return True
+            if re.search(r"[({,]\s*(?:\.\.\.)?$", before) and after[:1] in (",", ")", "}", "="):
+                return True
+            if after.startswith("=>") and not re.search(r"[\w$.]$", before):
+                return True
+        position = code.find(name, stop)
+    return False
+
+
 def probable_secret_fields(text: str, filename: str = "") -> list[str]:
     if filename.endswith((".py", ".pyi", ".pyw")):
         try:
@@ -3733,6 +3916,7 @@ def probable_secret_fields(text: str, filename: str = "") -> list[str]:
             return find_python_secrets(tree)
         except SyntaxError:
             pass
+    js_code = _js_code_only(text) if filename.endswith(JS_SUFFIXES) else None
     fields = []
     for match in SECRET_RE.finditer(text):
         value = match.group(2)
@@ -3741,12 +3925,14 @@ def probable_secret_fields(text: str, filename: str = "") -> list[str]:
         environment_reference = re.match(r"^[A-Z][A-Z0-9_]*=", value)
         env_expression = not is_quoted and bool(ENV_EXPRESSION_VALUE_RE.fullmatch(value))
         env_const_reference = not is_quoted and _is_env_derived_constant_reference(text, value)
+        js_name_reference = js_code is not None and _is_js_name_reference(js_code, match.start(2), match.end(2))
         safe_generated_placeholder = GENERATED_SECRET_PLACEHOLDER_RE.fullmatch(value)
         if (
             not shell_assignment
             and not environment_reference
             and not env_expression
             and not env_const_reference
+            and not js_name_reference
             and not SAFE_SECRET_VALUES.match(value)
             and not safe_generated_placeholder
         ):
@@ -5893,6 +6079,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.infer_ticket_base and args.base is None and not args.changed_file:
         args.base = infer_ticket_branch_base(root, manifest_path, args.head, report)
         args.include_worktree = bool(args.base) and args.head == "HEAD"
+    warn_uncommitted_excluded_by_base(args, root)
 
     if cache_allowed and manifest_path and manifest_path.is_file():
         cache_key = compute_preflight_cache_key(

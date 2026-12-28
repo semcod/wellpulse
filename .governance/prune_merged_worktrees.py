@@ -87,6 +87,43 @@ def is_ancestor(repo: Path, commit: str, target: str) -> bool:
     return res.returncode == 0
 
 
+def _terminal_receipt_merged(repo: Path, head: str, target_branch: str, target_sha: str) -> bool:
+    """Accept a squash or rebased merge proven by a verified terminal receipt.
+
+    The receipt binds the exact ticket head to the commit that landed on the
+    target. Verification reuses the managed ticket activity policy: the
+    terminal commit must be an ancestor of the target and the head must be
+    integrated by ancestry or a verified rewritten patch. A missing or
+    invalid policy or registry keeps the fail-closed ancestry result.
+    """
+    try:
+        import ticket_activity as activity
+    except ImportError:
+        try:
+            from scripts import ticket_activity as activity
+        except ImportError:
+            return False
+    try:
+        policy = activity.load_policy(repo)
+        registry = activity.registry_path(repo, policy)
+        if not os.path.lexists(registry):
+            return False
+        rows = activity._validate_registry(
+            activity._load(registry), activity.repository_ref(repo)
+        )
+        for receipt in rows:
+            if receipt.get("headSha") != head or receipt.get("targetBranch") != target_branch:
+                continue
+            rule = policy["terminalOutcomes"].get(receipt.get("outcome"))
+            if not isinstance(rule, dict) or rule.get("releasesReservation") is not True:
+                continue
+            if activity._terminal_verified(repo, receipt, rule, target_sha):
+                return True
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+        return False
+    return False
+
+
 def _commit(repo: Path, ref: str) -> str | None:
     result = git_cmd(repo, "rev-parse", "--verify", ref + "^{commit}")
     value = result.stdout.strip()
@@ -706,7 +743,9 @@ def prune_merged_worktrees(
                 skip("dirty (uncommitted, untracked or ignored data)")
                 continue
 
-        if not is_ancestor(repo, head, target_sha):
+        if not is_ancestor(repo, head, target_sha) and not _terminal_receipt_merged(
+            repo, head, target_name, target_sha
+        ):
             skip(f"not merged into {target_ref}", head=head)
             continue
 

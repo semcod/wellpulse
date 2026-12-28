@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://wellmanifest.dev/schemas/standard-adoption/v1",
+  "$id": "https://wellmanifest.com/schemas/standard-adoption/v1",
   "title": "Wellmanifest standard pack adoption",
   "type": "object",
   "additionalProperties": false,

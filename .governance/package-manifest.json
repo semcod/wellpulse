@@ -816,6 +816,12 @@
       "target": ".governance/controller_store_compaction.py",
       "strategy": "managed",
       "executable": true
+    },
+    {
+      "source": "template/files/cache.template.json",
+      "target": ".cache",
+      "strategy": "seed",
+      "executable": false
     }
   ]
 }
